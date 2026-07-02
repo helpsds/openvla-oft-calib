@@ -24,7 +24,14 @@ json_numpy.patch()
 from prismatic.extern.hf.configuration_prismatic import OpenVLAConfig
 from prismatic.extern.hf.modeling_prismatic import OpenVLAForActionPrediction
 from prismatic.extern.hf.processing_prismatic import PrismaticImageProcessor, PrismaticProcessor
-from prismatic.models.action_heads import DiffusionActionHead, L1RegressionActionHead
+from prismatic.models.action_heads import (
+    DecoupledActionHead,
+    DiffusionActionHead,
+    L1RegressionActionHead,
+)
+from prismatic.models.residual_gripper_head import (
+    ResidualGripperCalibrationHead,
+)
 from prismatic.models.film_vit_wrapper import FiLMedPrismaticVisionBackbone
 from prismatic.models.projectors import NoisyActionProjector, ProprioProjector
 from prismatic.vla.constants import (
@@ -196,6 +203,38 @@ def check_model_logic_mismatch(pretrained_checkpoint: str) -> None:
 
         checkpoint_filepath = os.path.join(pretrained_checkpoint, filename)
         _handle_file_sync(curr_filepath, checkpoint_filepath, filename)
+
+
+def get_component_checkpoint_root(cfg: Any) -> str:
+    """Return the directory containing action/proprio/calibrator components."""
+    component_checkpoint = getattr(
+        cfg,
+        "component_checkpoint",
+        "",
+    )
+    if component_checkpoint:
+        return str(component_checkpoint)
+    return str(cfg.pretrained_checkpoint)
+
+
+def find_optional_checkpoint_file(
+    pretrained_checkpoint: str,
+    file_pattern: str,
+) -> Optional[str]:
+    """Find zero or one component checkpoint; fail on ambiguity."""
+    checkpoint_files = []
+    for filename in os.listdir(pretrained_checkpoint):
+        if file_pattern in filename and "checkpoint" in filename:
+            checkpoint_files.append(
+                os.path.join(pretrained_checkpoint, filename)
+            )
+
+    if len(checkpoint_files) > 1:
+        raise AssertionError(
+            f"Expected at most 1 {file_pattern} checkpoint but found "
+            f"{len(checkpoint_files)} in {pretrained_checkpoint}"
+        )
+    return checkpoint_files[0] if checkpoint_files else None
 
 
 def find_checkpoint_file(pretrained_checkpoint: str, file_pattern: str) -> str:
@@ -428,7 +467,11 @@ def get_proprio_projector(cfg: Any, llm_dim: int, proprio_dim: int) -> ProprioPr
         state_dict = load_component_state_dict(proprio_projector_path)
         proprio_projector.load_state_dict(state_dict)
     else:
-        checkpoint_path = find_checkpoint_file(cfg.pretrained_checkpoint, "proprio_projector")
+        component_root = get_component_checkpoint_root(cfg)
+        checkpoint_path = find_checkpoint_file(
+            component_root,
+            "proprio_projector",
+        )
         state_dict = load_component_state_dict(checkpoint_path)
         proprio_projector.load_state_dict(state_dict)
 
@@ -454,66 +497,179 @@ def get_noisy_action_projector(cfg: Any, llm_dim: int) -> NoisyActionProjector:
     noisy_action_projector.eval()
 
     # Find and load checkpoint
-    checkpoint_path = find_checkpoint_file(cfg.pretrained_checkpoint, "noisy_action_projector")
+    checkpoint_path = find_checkpoint_file(
+        get_component_checkpoint_root(cfg),
+        "noisy_action_projector",
+    )
     state_dict = load_component_state_dict(checkpoint_path)
     noisy_action_projector.load_state_dict(state_dict)
 
     return noisy_action_projector
 
 
-def get_action_head(cfg: Any, llm_dim: int) -> Union[L1RegressionActionHead, DiffusionActionHead]:
-    """
-    Get action head for continuous value prediction.
+def get_action_head(
+    cfg: Any,
+    llm_dim: int,
+) -> Union[
+    DecoupledActionHead,
+    L1RegressionActionHead,
+    DiffusionActionHead,
+    ResidualGripperCalibrationHead,
+]:
+    """Load the selected continuous action head."""
+    assert not (
+        cfg.use_l1_regression and cfg.use_diffusion
+    ), "Cannot use both L1 regression and diffusion action head!"
 
-    Args:
-        cfg: Configuration object with model parameters
-        llm_dim: Dimension of the language model
+    use_residual = getattr(
+        cfg,
+        "use_residual_gripper_calibration",
+        False,
+    )
+    use_decoupled = getattr(
+        cfg,
+        "use_decoupled_action_head",
+        False,
+    )
 
-    Returns:
-        Union[L1RegressionActionHead, DiffusionActionHead]: The initialized action head
+    if use_residual and use_decoupled:
+        raise ValueError(
+            "Residual gripper calibration and the decoupled "
+            "action head are mutually exclusive."
+        )
 
-    Raises:
-        AssertionError: If both L1 regression and diffusion are specified
-    """
-    assert not (cfg.use_l1_regression and cfg.use_diffusion), "Cannot use both L1 regression and diffusion action head!"
+    component_root = get_component_checkpoint_root(cfg)
 
-    # Initialize appropriate action head based on configuration
     if cfg.use_l1_regression:
-        action_head = L1RegressionActionHead(input_dim=llm_dim, hidden_dim=llm_dim, action_dim=ACTION_DIM)
+        if use_residual:
+            if model_is_on_hf_hub(component_root):
+                raise ValueError(
+                    "Residual calibration currently requires a local "
+                    "component checkpoint directory."
+                )
+
+            base_action_head = L1RegressionActionHead(
+                input_dim=llm_dim,
+                hidden_dim=llm_dim,
+                action_dim=ACTION_DIM,
+            )
+            base_action_head_path = find_checkpoint_file(
+                component_root,
+                "action_head",
+            )
+            base_action_head.load_state_dict(
+                load_component_state_dict(
+                    base_action_head_path
+                )
+            )
+
+            action_head = ResidualGripperCalibrationHead(
+                base_action_head=base_action_head,
+                hidden_dim=llm_dim,
+                calibration_dim=getattr(
+                    cfg,
+                    "residual_gripper_hidden_dim",
+                    128,
+                ),
+            )
+
+            calibrator_path = find_optional_checkpoint_file(
+                component_root,
+                "gripper_calibrator",
+            )
+            if calibrator_path is None:
+                print(
+                    "No gripper calibrator checkpoint found; "
+                    "using exact zero-residual initialization."
+                )
+            else:
+                action_head.calibrator.load_state_dict(
+                    load_component_state_dict(
+                        calibrator_path
+                    )
+                )
+                print(
+                    "Loaded residual gripper calibrator: "
+                    f"{calibrator_path}"
+                )
+
+        elif use_decoupled:
+            action_head = DecoupledActionHead(
+                input_dim=llm_dim,
+                hidden_dim=llm_dim,
+                arm_dim=6,
+                gripper_threshold=getattr(
+                    cfg,
+                    "gripper_threshold",
+                    0.5,
+                ),
+            )
+        else:
+            action_head = L1RegressionActionHead(
+                input_dim=llm_dim,
+                hidden_dim=llm_dim,
+                action_dim=ACTION_DIM,
+            )
+
     elif cfg.use_diffusion:
         action_head = DiffusionActionHead(
-            input_dim=llm_dim, hidden_dim=llm_dim, action_dim=ACTION_DIM, num_diffusion_steps_train=cfg.num_diffusion_steps_train
+            input_dim=llm_dim,
+            hidden_dim=llm_dim,
+            action_dim=ACTION_DIM,
+            num_diffusion_steps_train=(
+                cfg.num_diffusion_steps_train
+            ),
         )
-        # Set number of diffusion steps for inference
-        action_head.noise_scheduler.set_timesteps(cfg.num_diffusion_steps_inference)
+        action_head.noise_scheduler.set_timesteps(
+            cfg.num_diffusion_steps_inference
+        )
     else:
-        raise ValueError("Either use_l1_regression or use_diffusion must be True")
+        raise ValueError(
+            "Either use_l1_regression or use_diffusion must be True"
+        )
+
+    # Residual mode already loaded both component checkpoints above.
+    if not use_residual:
+        action_head = action_head.to(torch.bfloat16).to(DEVICE)
+        action_head.eval()
+
+        if model_is_on_hf_hub(cfg.pretrained_checkpoint):
+            model_path_to_action_head_name = {
+                "moojink/openvla-7b-oft-finetuned-libero-spatial":
+                    "action_head--150000_checkpoint.pt",
+                "moojink/openvla-7b-oft-finetuned-libero-object":
+                    "action_head--150000_checkpoint.pt",
+                "moojink/openvla-7b-oft-finetuned-libero-goal":
+                    "action_head--50000_checkpoint.pt",
+                "moojink/openvla-7b-oft-finetuned-libero-10":
+                    "action_head--150000_checkpoint.pt",
+                "moojink/openvla-7b-oft-finetuned-libero-spatial-object-goal-10":
+                    "action_head--300000_checkpoint.pt",
+            }
+            if cfg.pretrained_checkpoint not in (
+                model_path_to_action_head_name
+            ):
+                raise ValueError(
+                    "Unsupported HF Hub pretrained checkpoint found!"
+                )
+            action_head_path = hf_hub_download(
+                repo_id=cfg.pretrained_checkpoint,
+                filename=model_path_to_action_head_name[
+                    cfg.pretrained_checkpoint
+                ],
+            )
+        else:
+            action_head_path = find_checkpoint_file(
+                component_root,
+                "action_head",
+            )
+
+        action_head.load_state_dict(
+            load_component_state_dict(action_head_path)
+        )
 
     action_head = action_head.to(torch.bfloat16).to(DEVICE)
     action_head.eval()
-
-    # Find and load checkpoint (may be on Hugging Face Hub or stored locally)
-    if model_is_on_hf_hub(cfg.pretrained_checkpoint):
-        model_path_to_action_head_name = {
-            "moojink/openvla-7b-oft-finetuned-libero-spatial": "action_head--150000_checkpoint.pt",
-            "moojink/openvla-7b-oft-finetuned-libero-object": "action_head--150000_checkpoint.pt",
-            "moojink/openvla-7b-oft-finetuned-libero-goal": "action_head--50000_checkpoint.pt",
-            "moojink/openvla-7b-oft-finetuned-libero-10": "action_head--150000_checkpoint.pt",
-            "moojink/openvla-7b-oft-finetuned-libero-spatial-object-goal-10": "action_head--300000_checkpoint.pt",
-        }
-        if cfg.pretrained_checkpoint not in model_path_to_action_head_name.keys():
-            raise ValueError("Unsupported HF Hub pretrained checkpoint found!")
-        # Download proprio projector directly from HF Hub
-        action_head_path = hf_hub_download(
-            repo_id=cfg.pretrained_checkpoint, filename=model_path_to_action_head_name[cfg.pretrained_checkpoint]
-        )
-        state_dict = load_component_state_dict(action_head_path)
-        action_head.load_state_dict(state_dict)
-    else:
-        checkpoint_path = find_checkpoint_file(cfg.pretrained_checkpoint, "action_head")
-        state_dict = load_component_state_dict(checkpoint_path)
-        action_head.load_state_dict(state_dict)
-
     return action_head
 
 

@@ -86,9 +86,14 @@ class GenerateConfig:
     # Model-specific parameters
     #################################################################################################################
     model_family: str = "openvla"                    # Model family
-    pretrained_checkpoint: Union[str, Path] = ""     # Pretrained checkpoint path
+    pretrained_checkpoint: Union[str, Path] = ""     # Base VLA checkpoint path
+    component_checkpoint: Union[str, Path] = ""      # Optional directory containing action/proprio/calibrator checkpoints
 
     use_l1_regression: bool = True                   # If True, uses continuous action head with L1 regression objective
+    use_decoupled_action_head: bool = False          # Use 6D arm regression + binary gripper classification
+    use_residual_gripper_calibration: bool = False    # Preserve official 7D head and calibrate only gripper
+    residual_gripper_hidden_dim: int = 128            # Hidden width of residual gripper calibrator
+    gripper_threshold: float = 0.5                   # Binary gripper probability threshold
     use_diffusion: bool = False                      # If True, uses continuous action head with diffusion modeling objective (DDIM)
     num_diffusion_steps_train: int = 50              # (When `diffusion==True`) Number of diffusion steps used for training
     num_diffusion_steps_inference: int = 50          # (When `diffusion==True`) Number of diffusion steps used for inference
@@ -138,6 +143,32 @@ def validate_config(cfg: GenerateConfig) -> None:
         assert cfg.center_crop, "Expecting `center_crop==True` because model was trained with image augmentations!"
 
     assert not (cfg.load_in_8bit and cfg.load_in_4bit), "Cannot use both 8-bit and 4-bit quantization!"
+    if cfg.use_decoupled_action_head:
+        assert cfg.use_l1_regression, (
+            "Decoupled action head requires "
+            "--use_l1_regression True"
+        )
+        assert not cfg.use_diffusion, (
+            "Decoupled action head does not support diffusion"
+        )
+
+    if cfg.use_residual_gripper_calibration:
+        assert cfg.use_l1_regression, (
+            "Residual gripper calibration requires "
+            "--use_l1_regression True"
+        )
+        assert not cfg.use_diffusion, (
+            "Residual gripper calibration does not support diffusion"
+        )
+        assert not cfg.use_decoupled_action_head, (
+            "Residual gripper calibration and the decoupled "
+            "action head are mutually exclusive"
+        )
+        if not cfg.component_checkpoint:
+            raise ValueError(
+                "Residual gripper calibration requires "
+                "--component_checkpoint <directory>."
+            )
 
     # Validate task suite
     assert cfg.task_suite_name in [suite.value for suite in TaskSuite], f"Invalid task suite: {cfg.task_suite_name}"

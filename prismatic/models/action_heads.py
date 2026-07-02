@@ -94,18 +94,222 @@ class L1RegressionActionHead(nn.Module):
         self.model = MLPResNet(
             num_blocks=2, input_dim=input_dim*ACTION_DIM, hidden_dim=hidden_dim, output_dim=action_dim
         )
+    
+    def forward_features(self, actions_hidden_states):
+        batch_size = actions_hidden_states.shape[0]
+        x = actions_hidden_states.reshape(
+            batch_size,
+            NUM_ACTIONS_CHUNK,
+            -1,
+        )
+        x = self.model.layer_norm1(x)
+        x = self.model.fc1(x)
+        x = self.model.relu(x)
+        for block in self.model.mlp_resnet_blocks:
+            x = block(x)
+        x = self.model.layer_norm2(x)
+        return x
 
     def predict_action(self, actions_hidden_states):
-        # actions_hidden_states: last hidden states of Transformer corresponding to action tokens in sequence
-        # - shape: (batch_size, chunk_len * action_dim, hidden_dim)
-        # ground_truth_actions: ground-truth actions
-        # - shape: (batch_size, chunk_len, action_dim)
-        batch_size = actions_hidden_states.shape[0]
-        device = actions_hidden_states.device
-        rearranged_actions_hidden_states = actions_hidden_states.reshape(batch_size, NUM_ACTIONS_CHUNK, -1)
-        action = self.model(rearranged_actions_hidden_states)
-        return action
+        features = self.forward_features(actions_hidden_states)
+        return self.model.fc2(features)
 
+class DecoupledActionHead(nn.Module):
+    """
+    Continuous arm regression plus an independent binary gripper classifier.
+
+    The seven action-token hidden states for each chunk step are flattened into
+    one feature vector, matching the original OFT L1 head. A shared MLP trunk
+    then feeds two lightweight output layers:
+      - six continuous arm dimensions;
+      - one gripper logit.
+
+    This preserves the original OFT representation capacity without duplicating
+    the large input projection.
+    """
+
+    def __init__(
+        self,
+        input_dim=4096,
+        hidden_dim=4096,
+        arm_dim=6,
+        gripper_threshold=0.5,
+    ):
+        super().__init__()
+        self.arm_dim = arm_dim
+        self.gripper_threshold = gripper_threshold
+
+        flattened_input_dim = input_dim * ACTION_DIM
+        self.layer_norm1 = nn.LayerNorm(flattened_input_dim)
+        self.fc1 = nn.Linear(flattened_input_dim, hidden_dim)
+        self.relu = nn.ReLU()
+        self.mlp_resnet_blocks = nn.ModuleList(
+            [MLPResNetBlock(dim=hidden_dim) for _ in range(2)]
+        )
+        self.layer_norm2 = nn.LayerNorm(hidden_dim)
+        self.arm_head = nn.Linear(hidden_dim, arm_dim)
+        self.gripper_head = nn.Linear(hidden_dim, 1)
+
+        self.last_gripper_logits = None
+        self.last_gripper_probs = None
+
+    def _encode(self, actions_hidden_states):
+        batch_size = actions_hidden_states.shape[0]
+        x = actions_hidden_states.reshape(batch_size, NUM_ACTIONS_CHUNK, -1)
+        x = self.layer_norm1(x)
+        x = self.fc1(x)
+        x = self.relu(x)
+        for block in self.mlp_resnet_blocks:
+            x = block(x)
+        return self.layer_norm2(x)
+
+    def predict_components(self, actions_hidden_states):
+        features = self._encode(actions_hidden_states)
+        arm_actions = self.arm_head(features)
+        gripper_logits = self.gripper_head(features).squeeze(-1)
+        return arm_actions, gripper_logits
+
+    def predict_action(self, actions_hidden_states):
+        arm_actions, gripper_logits = self.predict_components(actions_hidden_states)
+        # Compute probabilities in FP32 for diagnostics only.
+        gripper_probs = torch.sigmoid(gripper_logits.float())
+
+        # The migrated official OFT output has already been shifted by -0.5,
+        # so zero is the exact execution boundary. Threshold the raw score
+        # directly to avoid BF16 sigmoid rounding near 0.5.
+        gripper_actions = (
+            gripper_logits >= 0.0
+        ).to(dtype=arm_actions.dtype)
+
+        self.last_gripper_logits = gripper_logits.detach()
+        self.last_gripper_probs = gripper_probs.detach()
+
+        return torch.cat([arm_actions, gripper_actions.unsqueeze(-1)], dim=-1)
+
+    @torch.no_grad()
+    def initialize_from_l1_state_dict(self, state_dict):
+        """Initialize from an official OFT L1 action-head checkpoint.
+
+        The shared trunk is copied exactly. The original seven-dimensional final
+        layer is split into a six-dimensional arm layer and a one-dimensional
+        gripper-logit layer, so the pre-training predictions are preserved before
+        the new BCE objective is applied.
+        """
+        if any(key.startswith("module.") for key in state_dict):
+            state_dict = {
+                key.removeprefix("module."): value
+                for key, value in state_dict.items()
+            }
+
+        source_prefix = "model."
+        self.layer_norm1.load_state_dict(
+            {
+                "weight": state_dict[source_prefix + "layer_norm1.weight"],
+                "bias": state_dict[source_prefix + "layer_norm1.bias"],
+            }
+        )
+        self.fc1.load_state_dict(
+            {
+                "weight": state_dict[source_prefix + "fc1.weight"],
+                "bias": state_dict[source_prefix + "fc1.bias"],
+            }
+        )
+        self.layer_norm2.load_state_dict(
+            {
+                "weight": state_dict[source_prefix + "layer_norm2.weight"],
+                "bias": state_dict[source_prefix + "layer_norm2.bias"],
+            }
+        )
+
+        for index, block in enumerate(self.mlp_resnet_blocks):
+            prefix = source_prefix + f"mlp_resnet_blocks.{index}."
+            block.load_state_dict(
+                {
+                    key.removeprefix(prefix): value
+                    for key, value in state_dict.items()
+                    if key.startswith(prefix)
+                }
+            )
+
+        output_weight = state_dict[source_prefix + "fc2.weight"]
+        output_bias = state_dict[source_prefix + "fc2.bias"]
+        if output_weight.shape[0] != ACTION_DIM:
+            raise ValueError(
+                f"Expected {ACTION_DIM} L1 output rows, got {output_weight.shape[0]}"
+            )
+
+        self.arm_head.weight.copy_(output_weight[: self.arm_dim])
+        self.arm_head.bias.copy_(output_bias[: self.arm_dim])
+        self.gripper_head.weight.copy_(output_weight[self.arm_dim : self.arm_dim + 1])
+        # Official OFT regresses gripper values in [0, 1] and uses 0.5
+        # as the binary decision boundary. Convert the regression output into
+        # a logit whose zero point corresponds exactly to that boundary.
+        self.gripper_head.bias.copy_(
+            output_bias[self.arm_dim : self.arm_dim + 1] - 0.5
+        )
+
+
+
+class ResidualGripperCalibrationHead(nn.Module):
+    def __init__(
+        self,
+        base_action_head,
+        hidden_dim=4096,
+        calibration_dim=128,
+    ):
+        super().__init__()
+
+        self.base_action_head = base_action_head
+
+        for parameter in self.base_action_head.parameters():
+            parameter.requires_grad = False
+
+        self.calibrator = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, calibration_dim),
+            nn.GELU(),
+            nn.Linear(calibration_dim, 1),
+        )
+
+        # 零初始化：初始时严格不改变官方模型
+        nn.init.zeros_(self.calibrator[-1].weight)
+        nn.init.zeros_(self.calibrator[-1].bias)
+
+    def predict_components(self, actions_hidden_states):
+        features = self.base_action_head.forward_features(
+            actions_hidden_states
+        )
+
+        base_actions = self.base_action_head.fc2(features)
+
+        delta = self.calibrator(
+            features
+        ).squeeze(-1)
+
+        gripper_score = (
+            base_actions[..., 6] - 0.5 + delta
+        )
+
+        return base_actions, gripper_score, delta
+
+    def predict_action(self, actions_hidden_states):
+        base_actions, gripper_score, _ = (
+            self.predict_components(
+                actions_hidden_states
+            )
+        )
+
+        gripper_action = (
+            gripper_score >= 0.0
+        ).to(base_actions.dtype)
+
+        return torch.cat(
+            [
+                base_actions[..., :6],
+                gripper_action.unsqueeze(-1),
+            ],
+            dim=-1,
+        )
 
 class NoisePredictionModel(nn.Module):
     """

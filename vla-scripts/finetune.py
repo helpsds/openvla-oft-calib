@@ -37,7 +37,13 @@ from experiments.robot.openvla_utils import (
 from prismatic.extern.hf.configuration_prismatic import OpenVLAConfig
 from prismatic.extern.hf.modeling_prismatic import OpenVLAForActionPrediction
 from prismatic.extern.hf.processing_prismatic import PrismaticImageProcessor, PrismaticProcessor
-from prismatic.models.action_heads import DiffusionActionHead, L1RegressionActionHead
+
+from prismatic.models.action_heads import (
+    DecoupledActionHead,
+    DiffusionActionHead,
+    L1RegressionActionHead,
+)
+from prismatic.models.residual_gripper_head import ResidualGripperCalibrationHead
 from prismatic.models.backbones.llm.prompting import PurePromptBuilder
 from prismatic.models.film_vit_wrapper import FiLMedPrismaticVisionBackbone
 from prismatic.models.projectors import (
@@ -76,8 +82,19 @@ class FinetuneConfig:
     run_root_dir: Path = Path("runs")                # Path to directory to store logs & checkpoints
     shuffle_buffer_size: int = 100_000               # Dataloader shuffle buffer size (can reduce if OOM errors occur)
 
+
+
     # Algorithm and architecture
     use_l1_regression: bool = True                   # If True, trains continuous action head with L1 regression objective
+    use_decoupled_action_head: bool = False          # Split 6D arm regression and binary gripper classification
+    gripper_loss_weight: float = 0.5                 # Weight for BCE gripper loss
+    gripper_transition_weight: float = 1.0           # Extra weight on ground-truth gripper transition steps
+    velocity_loss_weight: float = 0.0                # Weight for expert-matched arm delta consistency loss
+    use_residual_gripper_calibration: bool = False
+    residual_gripper_hidden_dim: int = 128
+    residual_gripper_reg_weight: float = 0.1
+    freeze_base_policy: bool = True
+    decoupled_init_from_l1: bool = True              # Initialize V2 head from official OFT L1 action head
     use_diffusion: bool = False                      # If True, trains continuous action head with diffusion modeling objective (DDIM)
     num_diffusion_steps_train: int = 50              # (When `diffusion==True`) Number of diffusion steps used for training
     use_film: bool = False                           # If True, uses FiLM to infuse language inputs into visual features
@@ -172,6 +189,11 @@ def get_run_id(cfg) -> str:
         )
         if cfg.use_lora:
             run_id += f"+lora-r{cfg.lora_rank}+dropout-{cfg.lora_dropout}"
+        if cfg.use_residual_gripper_calibration:
+            run_id += (
+                f"+residual-gripper-h{cfg.residual_gripper_hidden_dim}"
+                f"+reg-{cfg.residual_gripper_reg_weight}"
+            )
         if cfg.image_aug:
             run_id += "--image_aug"
         if cfg.run_id_note is not None:
@@ -194,6 +216,25 @@ def load_checkpoint(module_name: str, path: str, step: int, device: str = "cpu")
     """
     checkpoint_path = os.path.join(path, f"{module_name}--{step}_checkpoint.pt")
     print(f"Loading checkpoint: {checkpoint_path}")
+    state_dict = torch.load(checkpoint_path, weights_only=True, map_location=device)
+    return remove_ddp_in_checkpoint(state_dict)
+
+
+def load_latest_component_checkpoint(component_name: str, path: str, device: str = "cpu") -> dict:
+    """Load the highest-step component checkpoint from a local OFT directory."""
+    checkpoint_paths = list(Path(path).glob(f"{component_name}--*_checkpoint.pt"))
+    if not checkpoint_paths:
+        raise FileNotFoundError(
+            f"No {component_name} checkpoint found in {path}. "
+            f"Expected a file like {component_name}--150000_checkpoint.pt"
+        )
+
+    def checkpoint_step(checkpoint_path: Path) -> int:
+        name = checkpoint_path.name
+        return int(name.split("--", 1)[1].split("_checkpoint.pt", 1)[0])
+
+    checkpoint_path = max(checkpoint_paths, key=checkpoint_step)
+    print(f"Loading initialization checkpoint: {checkpoint_path}")
     state_dict = torch.load(checkpoint_path, weights_only=True, map_location=device)
     return remove_ddp_in_checkpoint(state_dict)
 
@@ -275,6 +316,12 @@ def run_forward_pass(
     action_tokenizer,
     device_id,
     use_l1_regression,
+    use_decoupled_action_head,
+    use_residual_gripper_calibration,
+    residual_gripper_reg_weight,
+    gripper_loss_weight,
+    gripper_transition_weight,
+    velocity_loss_weight,
     use_diffusion,
     use_proprio,
     use_film,
@@ -294,6 +341,12 @@ def run_forward_pass(
         action_tokenizer (ActionTokenizer): Action tokenizer.
         device_id (str): Device ID.
         use_l1_regression (bool): Whether to use L1 regression.
+        use_decoupled_action_head (bool): Whether to use separate arm and gripper outputs.
+        use_residual_gripper_calibration (bool): Whether to train only a residual gripper calibrator.
+        residual_gripper_reg_weight (float): L2 penalty weight applied to the gripper residual.
+        gripper_loss_weight (float): Weight for the gripper BCE objective.
+        gripper_transition_weight (float): Extra BCE weight at gripper state transitions.
+        velocity_loss_weight (float): Weight for arm action-delta consistency.
         use_diffusion (bool): Whether to use diffusion.
         use_proprio (bool): Whether to use proprioceptive state as input.
         use_film (bool): Whether to use FiLM for better language following.
@@ -384,10 +437,174 @@ def run_forward_pass(
         )  # (B, act_chunk_len, D)
 
         if use_l1_regression:
-            # Predict action
-            predicted_actions = action_head.module.predict_action(actions_hidden_states)
-            # Get full L1 loss
-            loss = torch.nn.L1Loss()(ground_truth_actions, predicted_actions)
+            if use_residual_gripper_calibration:
+                base_actions, gripper_score, residual = action_head(
+                    actions_hidden_states
+                )
+                target_gripper = (
+                    ground_truth_actions[..., 6] > 0
+                ).to(gripper_score.dtype)
+
+                transition_mask = torch.zeros_like(target_gripper)
+                transition_mask[:, 1:] = (
+                    target_gripper[:, 1:]
+                    != target_gripper[:, :-1]
+                ).to(target_gripper.dtype)
+                gripper_weights = (
+                    1.0
+                    + (gripper_transition_weight - 1.0)
+                    * transition_mask
+                )
+
+                gripper_bce_per_step = (
+                    torch.nn.functional.binary_cross_entropy_with_logits(
+                        gripper_score,
+                        target_gripper,
+                        reduction="none",
+                    )
+                )
+                gripper_bce_loss = (
+                    gripper_bce_per_step * gripper_weights
+                ).sum() / gripper_weights.sum().clamp_min(1.0)
+
+                # Compute regularization in FP32 for numerical stability.
+                residual_reg_loss = residual.float().square().mean()
+                loss = (
+                    gripper_bce_loss
+                    + residual_gripper_reg_weight
+                    * residual_reg_loss
+                )
+
+                predicted_gripper = (
+                    gripper_score >= 0.0
+                ).to(base_actions.dtype)
+                predicted_actions = torch.cat(
+                    [
+                        base_actions[..., :6],
+                        predicted_gripper.unsqueeze(-1),
+                    ],
+                    dim=-1,
+                )
+                gripper_accuracy = (
+                    (gripper_score >= 0.0)
+                    == (target_gripper >= 0.5)
+                ).float().mean()
+
+                metrics.update(
+                    {
+                        "gripper_bce_loss": gripper_bce_loss.item(),
+                        "gripper_accuracy": gripper_accuracy.item(),
+                        "residual_gripper_reg_loss": residual_reg_loss.item(),
+                        "residual_gripper_abs_mean": (
+                            residual.detach().float().abs().mean().item()
+                        ),
+                        "residual_gripper_abs_max": (
+                            residual.detach().float().abs().max().item()
+                        ),
+                    }
+                )
+
+            elif use_decoupled_action_head:
+                predicted_arm_actions, gripper_logits = (
+                    action_head.module.predict_components(
+                        actions_hidden_states
+                    )
+                )
+                target_arm_actions = ground_truth_actions[..., :6]
+                target_gripper = (
+                    ground_truth_actions[..., 6] > 0
+                ).to(gripper_logits.dtype)
+
+                arm_l1_loss = torch.nn.functional.l1_loss(
+                    predicted_arm_actions,
+                    target_arm_actions,
+                )
+
+                gripper_bce_per_step = (
+                    torch.nn.functional.binary_cross_entropy_with_logits(
+                        gripper_logits,
+                        target_gripper,
+                        reduction="none",
+                    )
+                )
+                transition_mask = torch.zeros_like(target_gripper)
+                transition_mask[:, 1:] = (
+                    target_gripper[:, 1:]
+                    != target_gripper[:, :-1]
+                ).to(target_gripper.dtype)
+                gripper_weights = (
+                    1.0
+                    + (gripper_transition_weight - 1.0)
+                    * transition_mask
+                )
+                gripper_bce_loss = (
+                    gripper_bce_per_step * gripper_weights
+                ).sum() / gripper_weights.sum().clamp_min(1.0)
+
+                if predicted_arm_actions.shape[1] > 1:
+                    predicted_arm_delta = (
+                        predicted_arm_actions[:, 1:]
+                        - predicted_arm_actions[:, :-1]
+                    )
+                    target_arm_delta = (
+                        target_arm_actions[:, 1:]
+                        - target_arm_actions[:, :-1]
+                    )
+                    velocity_consistency_loss = (
+                        torch.nn.functional.l1_loss(
+                            predicted_arm_delta,
+                            target_arm_delta,
+                        )
+                    )
+                else:
+                    velocity_consistency_loss = (
+                        arm_l1_loss.new_zeros(())
+                    )
+
+                loss = (
+                    arm_l1_loss
+                    + gripper_loss_weight * gripper_bce_loss
+                    + velocity_loss_weight
+                    * velocity_consistency_loss
+                )
+
+                predicted_gripper = torch.where(
+                    gripper_logits >= 0,
+                    torch.ones_like(gripper_logits),
+                    -torch.ones_like(gripper_logits),
+                )
+                predicted_actions = torch.cat(
+                    [
+                        predicted_arm_actions,
+                        predicted_gripper.unsqueeze(-1),
+                    ],
+                    dim=-1,
+                )
+                gripper_accuracy = (
+                    (gripper_logits >= 0)
+                    == (target_gripper >= 0.5)
+                ).float().mean()
+                metrics.update(
+                    {
+                        "arm_l1_loss": arm_l1_loss.item(),
+                        "gripper_bce_loss": gripper_bce_loss.item(),
+                        "gripper_accuracy": gripper_accuracy.item(),
+                        "velocity_consistency_loss": (
+                            velocity_consistency_loss.item()
+                        ),
+                    }
+                )
+            else:
+                # Original OFT continuous 7D action regression.
+                predicted_actions = (
+                    action_head.module.predict_action(
+                        actions_hidden_states
+                    )
+                )
+                loss = torch.nn.L1Loss()(
+                    ground_truth_actions,
+                    predicted_actions,
+                )
 
         if use_diffusion:
             # Predict noise
@@ -637,7 +854,22 @@ def save_training_checkpoint(
             )
 
         if (cfg.use_l1_regression or cfg.use_diffusion) and action_head is not None:
-            torch.save(action_head.state_dict(), checkpoint_dir / f"action_head--{checkpoint_name_suffix}")
+            if cfg.use_residual_gripper_calibration:
+                residual_head = action_head.module
+                torch.save(
+                    residual_head.base_action_head.state_dict(),
+                    checkpoint_dir / f"action_head--{checkpoint_name_suffix}",
+                )
+                torch.save(
+                    residual_head.calibrator.state_dict(),
+                    checkpoint_dir
+                    / f"gripper_calibrator--{checkpoint_name_suffix}",
+                )
+            else:
+                torch.save(
+                    action_head.state_dict(),
+                    checkpoint_dir / f"action_head--{checkpoint_name_suffix}",
+                )
 
         if cfg.use_film:
             # To be safe, just save the entire vision backbone (not just FiLM components)
@@ -718,6 +950,16 @@ def run_validation(
                 action_tokenizer=action_tokenizer,
                 device_id=device_id,
                 use_l1_regression=cfg.use_l1_regression,
+                use_decoupled_action_head=cfg.use_decoupled_action_head,
+                use_residual_gripper_calibration=(
+                    cfg.use_residual_gripper_calibration
+                ),
+                residual_gripper_reg_weight=(
+                    cfg.residual_gripper_reg_weight
+                ),
+                gripper_loss_weight=cfg.gripper_loss_weight,
+                gripper_transition_weight=cfg.gripper_transition_weight,
+                velocity_loss_weight=cfg.velocity_loss_weight,
                 use_diffusion=cfg.use_diffusion,
                 use_proprio=cfg.use_proprio,
                 use_film=cfg.use_film,
@@ -770,6 +1012,35 @@ def finetune(cfg: FinetuneConfig) -> None:
     assert not (cfg.use_l1_regression and cfg.use_diffusion), (
         "Cannot do both L1 regression and diffusion. Please pick one of them!"
     )
+    if cfg.use_decoupled_action_head:
+        assert cfg.use_l1_regression, (
+            "Decoupled action head requires --use_l1_regression True"
+        )
+        assert not cfg.use_diffusion, (
+            "Decoupled action head does not support diffusion"
+        )
+        assert ACTION_DIM == 7, (
+            f"Expected a 7D LIBERO action, got ACTION_DIM={ACTION_DIM}"
+        )
+
+    if cfg.use_residual_gripper_calibration:
+        assert cfg.use_l1_regression, (
+            "Residual gripper calibration requires "
+            "--use_l1_regression True"
+        )
+        assert not cfg.use_diffusion, (
+            "Residual gripper calibration does not support diffusion"
+        )
+        assert not cfg.use_decoupled_action_head, (
+            "Residual gripper calibration and the decoupled action "
+            "head are mutually exclusive"
+        )
+        assert cfg.freeze_base_policy, (
+            "Residual calibration must freeze the base policy"
+        )
+        assert ACTION_DIM == 7, (
+            f"Expected a 7D LIBERO action, got ACTION_DIM={ACTION_DIM}"
+        )
 
     # Trim trailing forward slash ('/') in VLA path if it exists
     cfg.vla_path = cfg.vla_path.rstrip("/")
@@ -871,8 +1142,17 @@ def finetune(cfg: FinetuneConfig) -> None:
             vla.model.vision_backbone.load_state_dict(state_dict)
         vla.model.vision_backbone = vla.model.vision_backbone.to(device_id)
 
-    # Wrap VLA with DDP
+    # Wrap VLA with DDP.
     vla = wrap_ddp(vla, device_id, find_unused=True)
+
+    if (
+        cfg.use_residual_gripper_calibration
+        and cfg.freeze_base_policy
+    ):
+        for parameter in vla.parameters():
+            parameter.requires_grad = False
+        vla.eval()
+        print("Residual mode: froze the complete VLA/LoRA policy.")
 
     # If applicable, instantiate proprio projector
     if cfg.use_proprio:
@@ -881,19 +1161,121 @@ def finetune(cfg: FinetuneConfig) -> None:
             "proprio_projector",
             cfg,
             device_id,
-            {"llm_dim": vla.module.llm_dim, "proprio_dim": PROPRIO_DIM},
+            {
+                "llm_dim": vla.module.llm_dim,
+                "proprio_dim": PROPRIO_DIM,
+            },
         )
+        if (
+            cfg.use_residual_gripper_calibration
+            and cfg.freeze_base_policy
+        ):
+            for parameter in proprio_projector.parameters():
+                parameter.requires_grad = False
+            proprio_projector.eval()
+            print("Residual mode: froze the proprio projector.")
 
     # If applicable, instantiate continuous action head for L1 regression
     if cfg.use_l1_regression:
-        action_head = init_module(
-            L1RegressionActionHead,
-            "action_head",
-            cfg,
-            device_id,
-            {"input_dim": vla.module.llm_dim, "hidden_dim": vla.module.llm_dim, "action_dim": ACTION_DIM},
-            to_bf16=True,
-        )
+        if cfg.use_residual_gripper_calibration:
+            official_action_head_state_dict = (
+                load_latest_component_checkpoint(
+                    "action_head",
+                    cfg.vla_path,
+                    device="cpu",
+                )
+            )
+            base_action_head = L1RegressionActionHead(
+                input_dim=vla.module.llm_dim,
+                hidden_dim=vla.module.llm_dim,
+                action_dim=ACTION_DIM,
+            )
+            base_action_head.load_state_dict(
+                official_action_head_state_dict
+            )
+
+            residual_head = ResidualGripperCalibrationHead(
+                base_action_head=base_action_head,
+                hidden_dim=vla.module.llm_dim,
+                calibration_dim=(
+                    cfg.residual_gripper_hidden_dim
+                ),
+            )
+            if cfg.resume:
+                calibrator_state = load_checkpoint(
+                    "gripper_calibrator",
+                    cfg.vla_path,
+                    cfg.resume_step,
+                    device="cpu",
+                )
+                residual_head.calibrator.load_state_dict(
+                    calibrator_state
+                )
+
+            residual_head = residual_head.to(
+                torch.bfloat16
+            ).to(device_id)
+            count_parameters(
+                residual_head,
+                "residual_gripper_calibration_head",
+            )
+            action_head = wrap_ddp(
+                residual_head,
+                device_id,
+                find_unused=False,
+            )
+            print(
+                "Initialized zero-residual gripper calibrator "
+                "from the official OFT 7D action head."
+            )
+
+        else:
+            action_head_class = (
+                DecoupledActionHead
+                if cfg.use_decoupled_action_head
+                else L1RegressionActionHead
+            )
+            action_head_args = (
+                {
+                    "input_dim": vla.module.llm_dim,
+                    "hidden_dim": vla.module.llm_dim,
+                    "arm_dim": 6,
+                }
+                if cfg.use_decoupled_action_head
+                else {
+                    "input_dim": vla.module.llm_dim,
+                    "hidden_dim": vla.module.llm_dim,
+                    "action_dim": ACTION_DIM,
+                }
+            )
+            action_head = init_module(
+                action_head_class,
+                "action_head",
+                cfg,
+                device_id,
+                action_head_args,
+                to_bf16=True,
+            )
+
+            if (
+                cfg.use_decoupled_action_head
+                and cfg.decoupled_init_from_l1
+                and not cfg.resume
+            ):
+                l1_state_dict = (
+                    load_latest_component_checkpoint(
+                        "action_head",
+                        cfg.vla_path,
+                        device="cpu",
+                    )
+                )
+                action_head.module.initialize_from_l1_state_dict(
+                    l1_state_dict
+                )
+                print(
+                    "Initialized decoupled action head from "
+                    "official OFT L1 action head."
+                )
 
     # If applicable, instantiate diffusion action head and noisy action projector
     if cfg.use_diffusion:
@@ -923,16 +1305,52 @@ def finetune(cfg: FinetuneConfig) -> None:
     if cfg.use_diffusion:
         NUM_PATCHES += 1
 
-    # Instantiate optimizer
-    trainable_params = [param for param in vla.parameters() if param.requires_grad]
-    if cfg.use_l1_regression or cfg.use_diffusion:
-        trainable_params += [param for param in action_head.parameters() if param.requires_grad]
-    if cfg.use_diffusion:
-        trainable_params += [param for param in noisy_action_projector.parameters() if param.requires_grad]
-    if cfg.use_proprio:
-        trainable_params += [param for param in proprio_projector.parameters() if param.requires_grad]
-    print(f"# total trainable params: {sum(p.numel() for p in trainable_params)}")
-    optimizer = AdamW(trainable_params, lr=cfg.learning_rate)
+    # Instantiate optimizer.
+    if cfg.use_residual_gripper_calibration:
+        trainable_params = [
+            parameter
+            for parameter in action_head.module.calibrator.parameters()
+            if parameter.requires_grad
+        ]
+        assert trainable_params, (
+            "Residual calibrator has no trainable parameters."
+        )
+        print(
+            "Residual mode optimizer: calibrator parameters only."
+        )
+    else:
+        trainable_params = [
+            parameter
+            for parameter in vla.parameters()
+            if parameter.requires_grad
+        ]
+        if cfg.use_l1_regression or cfg.use_diffusion:
+            trainable_params += [
+                parameter
+                for parameter in action_head.parameters()
+                if parameter.requires_grad
+            ]
+        if cfg.use_diffusion:
+            trainable_params += [
+                parameter
+                for parameter in noisy_action_projector.parameters()
+                if parameter.requires_grad
+            ]
+        if cfg.use_proprio:
+            trainable_params += [
+                parameter
+                for parameter in proprio_projector.parameters()
+                if parameter.requires_grad
+            ]
+
+    print(
+        "# total trainable params: "
+        f"{sum(parameter.numel() for parameter in trainable_params)}"
+    )
+    optimizer = AdamW(
+        trainable_params,
+        lr=cfg.learning_rate,
+    )
 
     # Record original learning rate
     original_lr = optimizer.param_groups[0]["lr"]
@@ -1026,11 +1444,29 @@ def finetune(cfg: FinetuneConfig) -> None:
         "curr_action_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
         "next_actions_accuracy": deque(maxlen=cfg.grad_accumulation_steps),
         "next_actions_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
+        "arm_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
+        "gripper_bce_loss": deque(maxlen=cfg.grad_accumulation_steps),
+        "gripper_accuracy": deque(maxlen=cfg.grad_accumulation_steps),
+        "velocity_consistency_loss": deque(maxlen=cfg.grad_accumulation_steps),
+        "residual_gripper_reg_loss": deque(
+            maxlen=cfg.grad_accumulation_steps
+        ),
+        "residual_gripper_abs_mean": deque(
+            maxlen=cfg.grad_accumulation_steps
+        ),
+        "residual_gripper_abs_max": deque(
+            maxlen=cfg.grad_accumulation_steps
+        ),
     }
 
     # Start training
     with tqdm.tqdm(total=cfg.max_steps, leave=False) as progress:
-        vla.train()
+        if cfg.use_residual_gripper_calibration:
+            vla.eval()
+            action_head.module.base_action_head.eval()
+            action_head.module.calibrator.train()
+        else:
+            vla.train()
         optimizer.zero_grad()
         for batch_idx, batch in enumerate(dataloader):
             # Compute training metrics and loss
@@ -1044,6 +1480,16 @@ def finetune(cfg: FinetuneConfig) -> None:
                 action_tokenizer=action_tokenizer,
                 device_id=device_id,
                 use_l1_regression=cfg.use_l1_regression,
+                use_decoupled_action_head=cfg.use_decoupled_action_head,
+                use_residual_gripper_calibration=(
+                    cfg.use_residual_gripper_calibration
+                ),
+                residual_gripper_reg_weight=(
+                    cfg.residual_gripper_reg_weight
+                ),
+                gripper_loss_weight=cfg.gripper_loss_weight,
+                gripper_transition_weight=cfg.gripper_transition_weight,
+                velocity_loss_weight=cfg.velocity_loss_weight,
                 use_diffusion=cfg.use_diffusion,
                 use_proprio=cfg.use_proprio,
                 use_film=cfg.use_film,
@@ -1129,8 +1575,13 @@ def finetune(cfg: FinetuneConfig) -> None:
                     distributed_state=distributed_state,
                     val_time_limit=cfg.val_time_limit,
                 )
-                # Set model back to training mode after validation
-                vla.train()
+                # Restore the correct mode after validation.
+                if cfg.use_residual_gripper_calibration:
+                    vla.eval()
+                    action_head.module.base_action_head.eval()
+                    action_head.module.calibrator.train()
+                else:
+                    vla.train()
 
             # Stop training when max_steps is reached
             if log_step == cfg.max_steps:
