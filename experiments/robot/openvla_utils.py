@@ -221,19 +221,25 @@ def find_optional_checkpoint_file(
     pretrained_checkpoint: str,
     file_pattern: str,
 ) -> Optional[str]:
-    """Find zero or one component checkpoint; fail on ambiguity."""
+    """Find zero or one exact PyTorch component checkpoint."""
     checkpoint_files = []
+
     for filename in os.listdir(pretrained_checkpoint):
-        if file_pattern in filename and "checkpoint" in filename:
+        if (
+            filename.startswith(f"{file_pattern}--")
+            and filename.endswith("_checkpoint.pt")
+        ):
             checkpoint_files.append(
                 os.path.join(pretrained_checkpoint, filename)
             )
 
     if len(checkpoint_files) > 1:
         raise AssertionError(
-            f"Expected at most 1 {file_pattern} checkpoint but found "
-            f"{len(checkpoint_files)} in {pretrained_checkpoint}"
+            f"Expected at most 1 {file_pattern} checkpoint "
+            f"but found {len(checkpoint_files)} "
+            f"in {pretrained_checkpoint}"
         )
+
     return checkpoint_files[0] if checkpoint_files else None
 
 
@@ -255,7 +261,11 @@ def find_checkpoint_file(pretrained_checkpoint: str, file_pattern: str) -> str:
 
     checkpoint_files = []
     for filename in os.listdir(pretrained_checkpoint):
-        if file_pattern in filename and "checkpoint" in filename:
+        # if file_pattern in filename and "checkpoint" in filename:
+        if (
+            filename.startswith(f"{file_pattern}--")
+            and filename.endswith("_checkpoint.pt")
+        ):
             full_path = os.path.join(pretrained_checkpoint, filename)
             checkpoint_files.append(full_path)
 

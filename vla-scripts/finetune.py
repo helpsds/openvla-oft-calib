@@ -475,15 +475,9 @@ def run_forward_pass(
                     * residual_reg_loss
                 )
 
-                predicted_gripper = (
-                    gripper_score >= 0.0
-                ).to(base_actions.dtype)
-                predicted_actions = torch.cat(
-                    [
-                        base_actions[..., :6],
-                        predicted_gripper.unsqueeze(-1),
-                    ],
-                    dim=-1,
+                predicted_actions = base_actions.clone()
+                predicted_actions[..., 6] = (
+                    base_actions[..., 6] + residual
                 )
                 gripper_accuracy = (
                     (gripper_score >= 0.0)
