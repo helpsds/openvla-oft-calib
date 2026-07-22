@@ -3,6 +3,9 @@ mixtures.py
 
 Defines a registry of dataset mixtures and weights for the Open-X Embodiment Datasets. Each dataset is associated with
 a float "sampling weight"
+
+Repository delta: OFT adds no-noop and task-specific mixtures used for
+continuous LIBERO/ALOHA fine-tuning.
 """
 
 from typing import Dict, List, Tuple

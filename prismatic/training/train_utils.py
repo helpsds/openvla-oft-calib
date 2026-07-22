@@ -1,4 +1,9 @@
-"""Utils for training/fine-tuning scripts."""
+"""OFT-specific training masks and metrics.
+
+Repository delta: action chunks place current and future action-token regions
+in one label sequence.  These helpers separate those regions for continuous
+action losses and diagnostic token accuracy.
+"""
 
 import torch
 

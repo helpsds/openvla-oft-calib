@@ -1,4 +1,9 @@
-"""Implementation of additional projectors for additional inputs to the VLA models."""
+"""Project additional continuous OFT inputs into the LLM embedding space.
+
+Repository delta: baseline OpenVLA has neither a proprio token nor diffusion
+noisy-action tokens.  The projectors here make those inputs dimensionally
+compatible with vision/language embeddings before multimodal concatenation.
+"""
 import torch
 import torch.nn as nn
 

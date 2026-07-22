@@ -3,6 +3,10 @@ openvla.py
 
 PyTorch Module defining OpenVLA as a lightweight wrapper around a PrismaticVLM; defines custom logic around
 discretizing actions with the ActionTokenizer.
+
+Repository delta: OFT's primary continuous-action implementation lives in the
+HuggingFace model and external action heads; this wrapper retains the baseline
+discrete-token interface for compatibility and avoids duplicating that logic.
 """
 
 from typing import Dict, List, Optional

@@ -1,4 +1,10 @@
-"""Utils for evaluating OpenVLA or fine-tuned OpenVLA policies."""
+"""Load and run baseline OpenVLA or continuous-action OpenVLA-OFT policies.
+
+Repository delta: in addition to the baseline VLA and processor, this module
+loads OFT action heads, proprio/noisy-action projectors, FiLM backbones, and the
+optional local residual-gripper calibrator.  Component checkpoints must use the
+same normalization statistics and tensor layout as training.
+"""
 
 import filecmp
 import json

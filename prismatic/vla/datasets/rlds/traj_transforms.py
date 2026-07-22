@@ -3,6 +3,9 @@ traj_transforms.py
 
 Contains trajectory transforms used in the orca data pipeline. Trajectory transforms operate on a dictionary
 that represents a single trajectory, meaning each tensor has the same leading dimension (the trajectory length).
+
+Repository delta: trajectory windows include future continuous actions so one
+training example supervises an entire OFT action chunk rather than one step.
 """
 
 import logging

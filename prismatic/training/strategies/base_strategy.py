@@ -6,6 +6,9 @@ functions, and initialization logic.
 
 Training Strategies (DDP, FSDP-Grad, FSDP-Full) tend to have a lot of repeated components; this class does a lot of
 heavy lifting.
+
+Repository delta: strategy plumbing is adapted to the OFT batch contract and
+to saving/loading action heads and projectors separately from the base VLA.
 """
 
 from abc import ABC, abstractmethod

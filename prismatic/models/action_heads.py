@@ -1,4 +1,10 @@
-"""Implementations of various action heads, which serve as alternatives to VLM sequential token prediction."""
+"""Continuous action heads used instead of baseline VLM token generation.
+
+Repository delta: the baseline ``openvla`` predicts discretized action tokens.
+OFT adds L1-regression and diffusion heads that consume action-token hidden
+states and emit a full continuous action chunk.  This local branch additionally
+contains decoupled arm/gripper variants used by the gripper experiments.
+"""
 
 import math
 

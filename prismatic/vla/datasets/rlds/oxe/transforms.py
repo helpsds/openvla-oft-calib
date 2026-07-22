@@ -3,6 +3,9 @@ transforms.py
 
 Defines a registry of per-dataset standardization transforms for each dataset in Open-X Embodiment.
 
+Repository delta: transforms expose the continuous action and proprio fields
+required by OFT while preserving the canonical RLDS output schema.
+
 Transforms adopt the following structure:
     Input: Dictionary of *batched* features (i.e., has leading time dimension)
     Output: Dictionary `step` =>> {

@@ -3,6 +3,9 @@ materialize.py
 
 Factory class for initializing Open-X Embodiment dataset kwargs and other parameters; provides and exports functions for
 clear control flow.
+
+Repository delta: the factory injects platform constants and OFT chunk/proprio
+settings so data preprocessing agrees with the selected action head.
 """
 
 from copy import deepcopy

@@ -2,6 +2,9 @@
 data_utils.py
 
 Additional RLDS-specific data utilities.
+
+Repository delta: dataset statistics and normalization helpers support OFT's
+continuous action/proprio tensors and must match inference-time unnormalization.
 """
 
 import hashlib

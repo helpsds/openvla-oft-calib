@@ -3,6 +3,9 @@ datasets.py
 
 Lightweight PyTorch Dataset Definition for wrapping RLDS TFDS Pipeline; just defines transform from RLDS default
 format to OpenVLA, IterableDataset shim.
+
+Repository delta: the sample transform also prepares OFT action chunks,
+proprioception, and optional multi-camera observations for continuous training.
 """
 
 from dataclasses import dataclass

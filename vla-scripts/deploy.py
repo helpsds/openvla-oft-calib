@@ -2,6 +2,9 @@
 deploy.py
 
 Starts VLA server which the client can query to get robot actions.
+
+Repository delta: deployment accepts OFT model settings and serializes
+continuous action chunks instead of assuming one baseline discretized action.
 """
 
 import os.path

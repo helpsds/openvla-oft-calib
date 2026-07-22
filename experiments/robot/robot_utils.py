@@ -1,4 +1,9 @@
-"""Utils for evaluating robot policies in various environments."""
+"""Common robot-policy evaluation utilities.
+
+Repository delta: unlike baseline single-token action decoding, OFT returns a
+continuous action chunk.  The helpers in this module route the extra model
+components and expose chunk-aware inference to each robot environment.
+"""
 
 import os
 import random

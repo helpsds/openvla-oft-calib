@@ -2,6 +2,11 @@
 run_libero_eval.py
 
 Evaluates a trained policy in a LIBERO simulation benchmark task suite.
+
+Repository delta: the baseline loop requests one discretized action at a time.
+This OFT loop can consume multi-camera/proprio observations, predict continuous
+action chunks, execute them open-loop, and optionally apply gripper threshold,
+delay, hysteresis, or residual-calibration experiments.
 """
 
 import json
@@ -103,6 +108,7 @@ class GenerateConfig:
 
     center_crop: bool = True                         # Center crop? (if trained w/ random crop image aug)
     num_open_loop_steps: int = 8                     # Number of actions to execute open-loop before requerying policy
+    gripper_delay_steps: int = 0                 # Delay only the final discrete gripper command
 
     lora_rank: int = 32                              # Rank of LoRA weight matrix (MAKE SURE THIS MATCHES TRAINING!)
 
@@ -336,6 +342,16 @@ def run_episode(
                "both speed and success rate), we recommend executing the full action chunk.")
     action_queue = deque(maxlen=cfg.num_open_loop_steps)
 
+    if cfg.gripper_delay_steps < 0:
+        raise ValueError(
+            "gripper_delay_steps must be >= 0, "
+            f"got {cfg.gripper_delay_steps}"
+        )
+
+    # Stores final discrete gripper commands after binarization and sign inversion.
+    # This queue is reset for every episode.
+    gripper_delay_queue = deque()
+
     # Setup
     t = 0
     replay_images = []
@@ -374,8 +390,45 @@ def run_episode(
             # Get action from queue
             action = action_queue.popleft()
 
-            # Process action
+            # Process action:
+            # continuous [0, 1] gripper output
+            # -> discrete [-1, +1] environment command
+            # -> OpenVLA sign inversion.
             action = process_action(action, cfg.model_family)
+
+            # Simulate actuator latency by delaying only the final
+            # discrete gripper command. The arm dimensions remain unchanged.
+            if cfg.gripper_delay_steps > 0:
+                action = np.asarray(action).copy()
+                current_gripper_command = float(action[-1])
+
+                # Hold the first actual gripper command while the delay
+                # queue is being initialized. Later command transitions
+                # are delayed by exactly cfg.gripper_delay_steps.
+                if len(gripper_delay_queue) == 0:
+                    gripper_delay_queue.extend(
+                        [current_gripper_command]
+                        * cfg.gripper_delay_steps
+                    )
+
+                gripper_delay_queue.append(
+                    current_gripper_command
+                )
+                action[-1] = (
+                    gripper_delay_queue.popleft()
+                )
+
+                if (
+                    current_gripper_command
+                    != float(action[-1])
+                ):
+                    print(
+                        "[gripper-delay]",
+                        f"t={t}",
+                        f"delay={cfg.gripper_delay_steps}",
+                        f"requested={current_gripper_command:+.1f}",
+                        f"executed={float(action[-1]):+.1f}",
+                    )
 
             # Execute action in environment
             obs, reward, done, info = env.step(action.tolist())

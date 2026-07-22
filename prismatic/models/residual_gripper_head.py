@@ -1,4 +1,10 @@
-"""Non-invasive residual gripper calibration for OpenVLA-OFT."""
+"""Non-invasive residual gripper calibration for OpenVLA-OFT.
+
+Repository delta: this is a local calibration extension, not part of baseline
+OpenVLA's discrete action path.  It freezes an official OFT L1 head, preserves
+arm dimensions 0..5 exactly, and applies only a bounded correction to gripper
+dimension 6.  Zero initialization is an explicit compatibility invariant.
+"""
 
 from __future__ import annotations
 
@@ -35,7 +41,7 @@ class ResidualGripperCalibrationHead(nn.Module):
         base_action_head: L1RegressionActionHead,
         hidden_dim: int = 4096,
         calibration_dim: int = 128,
-        normalized_gripper_threshold: float = 0.0,
+        normalized_gripper_threshold: float = 0.5,
         max_residual: float = 0.20,
         gate_temperature: float = 0.20,
     ) -> None:

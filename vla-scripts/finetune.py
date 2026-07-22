@@ -1,7 +1,12 @@
 """
 finetune.py
 
-Fine-tunes OpenVLA via LoRA.
+Fine-tunes OpenVLA via LoRA and the OpenVLA-OFT continuous-action objectives.
+
+Repository delta: the baseline script optimizes autoregressive action-token
+prediction.  This version adds chunked L1/diffusion losses, proprio and extra
+camera inputs, FiLM, separately checkpointed projectors/action heads, and an
+optional residual-gripper-only training mode that freezes the base policy.
 """
 
 import os
@@ -442,7 +447,8 @@ def run_forward_pass(
                     actions_hidden_states
                 )
                 target_gripper = (
-                    ground_truth_actions[..., 6] > 0
+                    ground_truth_actions[..., 6]
+                    >= action_head.module.normalized_gripper_threshold
                 ).to(gripper_score.dtype)
 
                 transition_mask = torch.zeros_like(target_gripper)
@@ -1160,427 +1166,459 @@ def finetune(cfg: FinetuneConfig) -> None:
                 "proprio_dim": PROPRIO_DIM,
             },
         )
+
+        # Residual calibration must use the official OFT proprio
+        # projector. init_module() otherwise creates a random module
+        # when cfg.resume is False.
+        if (
+            cfg.use_residual_gripper_calibration
+            and not cfg.resume
+        ):
+            official_proprio_state_dict = (
+                load_latest_component_checkpoint(
+                    "proprio_projector",
+                    cfg.vla_path,
+                    device="cpu",
+                )
+            )
+
+            proprio_projector.module.load_state_dict(
+                official_proprio_state_dict,
+                strict=True,
+            )
+
+            print(
+                "Loaded official OFT proprio projector "
+                "for residual calibration."
+            )
+
         if (
             cfg.use_residual_gripper_calibration
             and cfg.freeze_base_policy
         ):
             for parameter in proprio_projector.parameters():
                 parameter.requires_grad = False
+
             proprio_projector.eval()
+
+            print(
+                "Residual mode: froze the official "
+                "proprio projector."
+            )
             print("Residual mode: froze the proprio projector.")
 
-    # If applicable, instantiate continuous action head for L1 regression
-    if cfg.use_l1_regression:
-        if cfg.use_residual_gripper_calibration:
-            official_action_head_state_dict = (
-                load_latest_component_checkpoint(
-                    "action_head",
-                    cfg.vla_path,
-                    device="cpu",
-                )
-            )
-            base_action_head = L1RegressionActionHead(
-                input_dim=vla.module.llm_dim,
-                hidden_dim=vla.module.llm_dim,
-                action_dim=ACTION_DIM,
-            )
-            base_action_head.load_state_dict(
-                official_action_head_state_dict
-            )
-
-            residual_head = ResidualGripperCalibrationHead(
-                base_action_head=base_action_head,
-                hidden_dim=vla.module.llm_dim,
-                calibration_dim=(
-                    cfg.residual_gripper_hidden_dim
-                ),
-            )
-            if cfg.resume:
-                calibrator_state = load_checkpoint(
-                    "gripper_calibrator",
-                    cfg.vla_path,
-                    cfg.resume_step,
-                    device="cpu",
-                )
-                residual_head.calibrator.load_state_dict(
-                    calibrator_state
-                )
-
-            residual_head = residual_head.to(
-                torch.bfloat16
-            ).to(device_id)
-            count_parameters(
-                residual_head,
-                "residual_gripper_calibration_head",
-            )
-            action_head = wrap_ddp(
-                residual_head,
-                device_id,
-                find_unused=False,
-            )
-            print(
-                "Initialized zero-residual gripper calibrator "
-                "from the official OFT 7D action head."
-            )
-
-        else:
-            action_head_class = (
-                DecoupledActionHead
-                if cfg.use_decoupled_action_head
-                else L1RegressionActionHead
-            )
-            action_head_args = (
-                {
-                    "input_dim": vla.module.llm_dim,
-                    "hidden_dim": vla.module.llm_dim,
-                    "arm_dim": 6,
-                }
-                if cfg.use_decoupled_action_head
-                else {
-                    "input_dim": vla.module.llm_dim,
-                    "hidden_dim": vla.module.llm_dim,
-                    "action_dim": ACTION_DIM,
-                }
-            )
-            action_head = init_module(
-                action_head_class,
-                "action_head",
-                cfg,
-                device_id,
-                action_head_args,
-                to_bf16=True,
-            )
-
-            if (
-                cfg.use_decoupled_action_head
-                and cfg.decoupled_init_from_l1
-                and not cfg.resume
-            ):
-                l1_state_dict = (
+        # If applicable, instantiate continuous action head for L1 regression
+        if cfg.use_l1_regression:
+            if cfg.use_residual_gripper_calibration:
+                official_action_head_state_dict = (
                     load_latest_component_checkpoint(
                         "action_head",
                         cfg.vla_path,
                         device="cpu",
                     )
                 )
-                action_head.module.initialize_from_l1_state_dict(
-                    l1_state_dict
+                base_action_head = L1RegressionActionHead(
+                    input_dim=vla.module.llm_dim,
+                    hidden_dim=vla.module.llm_dim,
+                    action_dim=ACTION_DIM,
+                )
+                base_action_head.load_state_dict(
+                    official_action_head_state_dict
+                )
+
+                residual_head = ResidualGripperCalibrationHead(
+                    base_action_head=base_action_head,
+                    hidden_dim=vla.module.llm_dim,
+                    calibration_dim=(
+                        cfg.residual_gripper_hidden_dim
+                    ),
+                )
+                if cfg.resume:
+                    calibrator_state = load_checkpoint(
+                        "gripper_calibrator",
+                        cfg.vla_path,
+                        cfg.resume_step,
+                        device="cpu",
+                    )
+                    residual_head.calibrator.load_state_dict(
+                        calibrator_state
+                    )
+
+                residual_head = residual_head.to(
+                    torch.bfloat16
+                ).to(device_id)
+                count_parameters(
+                    residual_head,
+                    "residual_gripper_calibration_head",
+                )
+                action_head = wrap_ddp(
+                    residual_head,
+                    device_id,
+                    find_unused=False,
                 )
                 print(
-                    "Initialized decoupled action head from "
-                    "official OFT L1 action head."
+                    "Initialized zero-residual gripper calibrator "
+                    "from the official OFT 7D action head."
                 )
 
-    # If applicable, instantiate diffusion action head and noisy action projector
-    if cfg.use_diffusion:
-        action_head = init_module(
-            DiffusionActionHead,
-            "action_head",
-            cfg,
-            device_id,
-            {
-                "input_dim": vla.module.llm_dim,
-                "hidden_dim": vla.module.llm_dim,
-                "action_dim": ACTION_DIM,
-                "num_diffusion_steps_train": cfg.num_diffusion_steps_train,
-            },
-            to_bf16=True,
-        )
-        noisy_action_projector = init_module(
-            NoisyActionProjector, "noisy_action_projector", cfg, device_id, {"llm_dim": vla.module.llm_dim}
-        )
+            else:
+                action_head_class = (
+                    DecoupledActionHead
+                    if cfg.use_decoupled_action_head
+                    else L1RegressionActionHead
+                )
+                action_head_args = (
+                    {
+                        "input_dim": vla.module.llm_dim,
+                        "hidden_dim": vla.module.llm_dim,
+                        "arm_dim": 6,
+                    }
+                    if cfg.use_decoupled_action_head
+                    else {
+                        "input_dim": vla.module.llm_dim,
+                        "hidden_dim": vla.module.llm_dim,
+                        "action_dim": ACTION_DIM,
+                    }
+                )
+                action_head = init_module(
+                    action_head_class,
+                    "action_head",
+                    cfg,
+                    device_id,
+                    action_head_args,
+                    to_bf16=True,
+                )
 
-    # Get number of vision patches
-    NUM_PATCHES = vla.module.vision_backbone.get_num_patches() * vla.module.vision_backbone.get_num_images_in_input()
-    # If we have proprio inputs, a single proprio embedding is appended to the end of the vision patch embeddings
-    if cfg.use_proprio:
-        NUM_PATCHES += 1
-    # For diffusion, a single diffusion timestep embedding is appended to the end of the vision patch embeddings
-    if cfg.use_diffusion:
-        NUM_PATCHES += 1
+                if (
+                    cfg.use_decoupled_action_head
+                    and cfg.decoupled_init_from_l1
+                    and not cfg.resume
+                ):
+                    l1_state_dict = (
+                        load_latest_component_checkpoint(
+                            "action_head",
+                            cfg.vla_path,
+                            device="cpu",
+                        )
+                    )
+                    action_head.module.initialize_from_l1_state_dict(
+                        l1_state_dict
+                    )
+                    print(
+                        "Initialized decoupled action head from "
+                        "official OFT L1 action head."
+                    )
 
-    # Instantiate optimizer.
-    if cfg.use_residual_gripper_calibration:
-        trainable_params = [
-            parameter
-            for parameter in action_head.module.calibrator.parameters()
-            if parameter.requires_grad
-        ]
-        assert trainable_params, (
-            "Residual calibrator has no trainable parameters."
-        )
-        print(
-            "Residual mode optimizer: calibrator parameters only."
-        )
-    else:
-        trainable_params = [
-            parameter
-            for parameter in vla.parameters()
-            if parameter.requires_grad
-        ]
-        if cfg.use_l1_regression or cfg.use_diffusion:
-            trainable_params += [
-                parameter
-                for parameter in action_head.parameters()
-                if parameter.requires_grad
-            ]
+        # If applicable, instantiate diffusion action head and noisy action projector
         if cfg.use_diffusion:
-            trainable_params += [
-                parameter
-                for parameter in noisy_action_projector.parameters()
-                if parameter.requires_grad
-            ]
+            action_head = init_module(
+                DiffusionActionHead,
+                "action_head",
+                cfg,
+                device_id,
+                {
+                    "input_dim": vla.module.llm_dim,
+                    "hidden_dim": vla.module.llm_dim,
+                    "action_dim": ACTION_DIM,
+                    "num_diffusion_steps_train": cfg.num_diffusion_steps_train,
+                },
+                to_bf16=True,
+            )
+            noisy_action_projector = init_module(
+                NoisyActionProjector, "noisy_action_projector", cfg, device_id, {"llm_dim": vla.module.llm_dim}
+            )
+
+        # Get number of vision patches
+        NUM_PATCHES = vla.module.vision_backbone.get_num_patches() * vla.module.vision_backbone.get_num_images_in_input()
+        # If we have proprio inputs, a single proprio embedding is appended to the end of the vision patch embeddings
         if cfg.use_proprio:
-            trainable_params += [
+            NUM_PATCHES += 1
+        # For diffusion, a single diffusion timestep embedding is appended to the end of the vision patch embeddings
+        if cfg.use_diffusion:
+            NUM_PATCHES += 1
+
+        # Instantiate optimizer.
+        if cfg.use_residual_gripper_calibration:
+            trainable_params = [
                 parameter
-                for parameter in proprio_projector.parameters()
+                for parameter in action_head.module.calibrator.parameters()
                 if parameter.requires_grad
             ]
+            assert trainable_params, (
+                "Residual calibrator has no trainable parameters."
+            )
+            print(
+                "Residual mode optimizer: calibrator parameters only."
+            )
+        else:
+            trainable_params = [
+                parameter
+                for parameter in vla.parameters()
+                if parameter.requires_grad
+            ]
+            if cfg.use_l1_regression or cfg.use_diffusion:
+                trainable_params += [
+                    parameter
+                    for parameter in action_head.parameters()
+                    if parameter.requires_grad
+                ]
+            if cfg.use_diffusion:
+                trainable_params += [
+                    parameter
+                    for parameter in noisy_action_projector.parameters()
+                    if parameter.requires_grad
+                ]
+            if cfg.use_proprio:
+                trainable_params += [
+                    parameter
+                    for parameter in proprio_projector.parameters()
+                    if parameter.requires_grad
+                ]
 
-    print(
-        "# total trainable params: "
-        f"{sum(parameter.numel() for parameter in trainable_params)}"
-    )
-    optimizer = AdamW(
-        trainable_params,
-        lr=cfg.learning_rate,
-    )
+        print(
+            "# total trainable params: "
+            f"{sum(parameter.numel() for parameter in trainable_params)}"
+        )
+        optimizer = AdamW(
+            trainable_params,
+            lr=cfg.learning_rate,
+        )
 
-    # Record original learning rate
-    original_lr = optimizer.param_groups[0]["lr"]
+        # Record original learning rate
+        original_lr = optimizer.param_groups[0]["lr"]
 
-    # Create learning rate scheduler
-    scheduler = MultiStepLR(
-        optimizer,
-        milestones=[cfg.num_steps_before_decay],  # Number of steps after which LR will change
-        gamma=0.1,  # Multiplicative factor of learning rate decay
-    )
+        # Create learning rate scheduler
+        scheduler = MultiStepLR(
+            optimizer,
+            milestones=[cfg.num_steps_before_decay],  # Number of steps after which LR will change
+            gamma=0.1,  # Multiplicative factor of learning rate decay
+        )
 
-    # Create Action Tokenizer
-    action_tokenizer = ActionTokenizer(processor.tokenizer)
+        # Create Action Tokenizer
+        action_tokenizer = ActionTokenizer(processor.tokenizer)
 
-    # Load Fine-tuning Dataset =>> note that we use an RLDS-formatted dataset following Open X-Embodiment by default.
-    #   =>> If you want to use a non-RLDS dataset (e.g., a standard PyTorch Dataset) see the following commented block.
-    #   =>> Note that our training code does not loop over epochs because the RLDS loader does this implicitly; if using
-    #       your own Dataset, make sure to add the appropriate logic to the training loop!
-    #
-    # ---
-    # from prismatic.vla.datasets import DummyDataset
-    #
-    # train_dataset = DummyDataset(
-    #     action_tokenizer,
-    #     processor.tokenizer,
-    #     image_transform=processor.image_processor.apply_transform,
-    #     prompt_builder_fn=PurePromptBuilder,
-    # )
-    # ---
+        # Load Fine-tuning Dataset =>> note that we use an RLDS-formatted dataset following Open X-Embodiment by default.
+        #   =>> If you want to use a non-RLDS dataset (e.g., a standard PyTorch Dataset) see the following commented block.
+        #   =>> Note that our training code does not loop over epochs because the RLDS loader does this implicitly; if using
+        #       your own Dataset, make sure to add the appropriate logic to the training loop!
+        #
+        # ---
+        # from prismatic.vla.datasets import DummyDataset
+        #
+        # train_dataset = DummyDataset(
+        #     action_tokenizer,
+        #     processor.tokenizer,
+        #     image_transform=processor.image_processor.apply_transform,
+        #     prompt_builder_fn=PurePromptBuilder,
+        # )
+        # ---
 
-    # We assume that the model takes as input one third-person camera image and 1 or 2 optional wrist camera image(s)
-    use_wrist_image = cfg.num_images_in_input > 1
+        # We assume that the model takes as input one third-person camera image and 1 or 2 optional wrist camera image(s)
+        use_wrist_image = cfg.num_images_in_input > 1
 
-    # Create training and optional validation datasets
-    batch_transform = RLDSBatchTransform(
-        action_tokenizer,
-        processor.tokenizer,
-        image_transform=processor.image_processor.apply_transform,
-        prompt_builder_fn=PurePromptBuilder,
-        use_wrist_image=use_wrist_image,
-        use_proprio=cfg.use_proprio,
-    )
-    train_dataset = RLDSDataset(
-        cfg.data_root_dir,
-        cfg.dataset_name,
-        batch_transform,
-        resize_resolution=tuple(vla.module.config.image_sizes),
-        shuffle_buffer_size=cfg.shuffle_buffer_size,
-        image_aug=cfg.image_aug,
-    )
-    if cfg.use_val_set:
-        val_dataset = RLDSDataset(
+        # Create training and optional validation datasets
+        batch_transform = RLDSBatchTransform(
+            action_tokenizer,
+            processor.tokenizer,
+            image_transform=processor.image_processor.apply_transform,
+            prompt_builder_fn=PurePromptBuilder,
+            use_wrist_image=use_wrist_image,
+            use_proprio=cfg.use_proprio,
+        )
+        train_dataset = RLDSDataset(
             cfg.data_root_dir,
             cfg.dataset_name,
             batch_transform,
             resize_resolution=tuple(vla.module.config.image_sizes),
-            shuffle_buffer_size=cfg.shuffle_buffer_size // 10,
+            shuffle_buffer_size=cfg.shuffle_buffer_size,
             image_aug=cfg.image_aug,
-            train=False,
         )
+        if cfg.use_val_set:
+            val_dataset = RLDSDataset(
+                cfg.data_root_dir,
+                cfg.dataset_name,
+                batch_transform,
+                resize_resolution=tuple(vla.module.config.image_sizes),
+                shuffle_buffer_size=cfg.shuffle_buffer_size // 10,
+                image_aug=cfg.image_aug,
+                train=False,
+            )
 
-    # [Important] Save dataset statistics so that we can unnormalize actions during inference
-    if distributed_state.is_main_process:
-        save_dataset_statistics(train_dataset.dataset_statistics, run_dir)
+        # [Important] Save dataset statistics so that we can unnormalize actions during inference
+        if distributed_state.is_main_process:
+            save_dataset_statistics(train_dataset.dataset_statistics, run_dir)
 
-    # Create collator and dataloader
-    collator = PaddedCollatorForActionPrediction(
-        processor.tokenizer.model_max_length, processor.tokenizer.pad_token_id, padding_side="right"
-    )
-    dataloader = DataLoader(
-        train_dataset,
-        batch_size=cfg.batch_size,
-        sampler=None,
-        collate_fn=collator,
-        num_workers=0,  # Important: Set to 0 if using RLDS, which uses its own parallelism
-    )
-    if cfg.use_val_set:
-        val_batch_size = cfg.batch_size
-        val_dataloader = DataLoader(
-            val_dataset,
-            batch_size=val_batch_size,
+        # Create collator and dataloader
+        collator = PaddedCollatorForActionPrediction(
+            processor.tokenizer.model_max_length, processor.tokenizer.pad_token_id, padding_side="right"
+        )
+        dataloader = DataLoader(
+            train_dataset,
+            batch_size=cfg.batch_size,
             sampler=None,
             collate_fn=collator,
             num_workers=0,  # Important: Set to 0 if using RLDS, which uses its own parallelism
         )
-
-    # Deque to store recent train metrics (used for computing smoothened metrics for gradient accumulation)
-    recent_metrics = {
-        "loss_value": deque(maxlen=cfg.grad_accumulation_steps),
-        "curr_action_accuracy": deque(maxlen=cfg.grad_accumulation_steps),
-        "curr_action_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
-        "next_actions_accuracy": deque(maxlen=cfg.grad_accumulation_steps),
-        "next_actions_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
-        "arm_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
-        "gripper_bce_loss": deque(maxlen=cfg.grad_accumulation_steps),
-        "gripper_accuracy": deque(maxlen=cfg.grad_accumulation_steps),
-        "velocity_consistency_loss": deque(maxlen=cfg.grad_accumulation_steps),
-        "residual_gripper_reg_loss": deque(
-            maxlen=cfg.grad_accumulation_steps
-        ),
-        "residual_gripper_abs_mean": deque(
-            maxlen=cfg.grad_accumulation_steps
-        ),
-        "residual_gripper_abs_max": deque(
-            maxlen=cfg.grad_accumulation_steps
-        ),
-    }
-
-    # Start training
-    with tqdm.tqdm(total=cfg.max_steps, leave=False) as progress:
-        if cfg.use_residual_gripper_calibration:
-            vla.eval()
-            action_head.module.base_action_head.eval()
-            action_head.module.calibrator.train()
-        else:
-            vla.train()
-        optimizer.zero_grad()
-        for batch_idx, batch in enumerate(dataloader):
-            # Compute training metrics and loss
-            compute_diffusion_l1 = cfg.use_diffusion and batch_idx % cfg.diffusion_sample_freq == 0
-            loss, metrics = run_forward_pass(
-                vla=vla,
-                action_head=action_head,
-                noisy_action_projector=noisy_action_projector if cfg.use_diffusion else None,
-                proprio_projector=proprio_projector if cfg.use_proprio else None,
-                batch=batch,
-                action_tokenizer=action_tokenizer,
-                device_id=device_id,
-                use_l1_regression=cfg.use_l1_regression,
-                use_decoupled_action_head=cfg.use_decoupled_action_head,
-                use_residual_gripper_calibration=(
-                    cfg.use_residual_gripper_calibration
-                ),
-                residual_gripper_reg_weight=(
-                    cfg.residual_gripper_reg_weight
-                ),
-                gripper_loss_weight=cfg.gripper_loss_weight,
-                gripper_transition_weight=cfg.gripper_transition_weight,
-                velocity_loss_weight=cfg.velocity_loss_weight,
-                use_diffusion=cfg.use_diffusion,
-                use_proprio=cfg.use_proprio,
-                use_film=cfg.use_film,
-                num_patches=NUM_PATCHES,
-                compute_diffusion_l1=compute_diffusion_l1,
-                num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
+        if cfg.use_val_set:
+            val_batch_size = cfg.batch_size
+            val_dataloader = DataLoader(
+                val_dataset,
+                batch_size=val_batch_size,
+                sampler=None,
+                collate_fn=collator,
+                num_workers=0,  # Important: Set to 0 if using RLDS, which uses its own parallelism
             )
 
-            # Normalize loss to account for gradient accumulation
-            normalized_loss = loss / cfg.grad_accumulation_steps
+        # Deque to store recent train metrics (used for computing smoothened metrics for gradient accumulation)
+        recent_metrics = {
+            "loss_value": deque(maxlen=cfg.grad_accumulation_steps),
+            "curr_action_accuracy": deque(maxlen=cfg.grad_accumulation_steps),
+            "curr_action_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
+            "next_actions_accuracy": deque(maxlen=cfg.grad_accumulation_steps),
+            "next_actions_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
+            "arm_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
+            "gripper_bce_loss": deque(maxlen=cfg.grad_accumulation_steps),
+            "gripper_accuracy": deque(maxlen=cfg.grad_accumulation_steps),
+            "velocity_consistency_loss": deque(maxlen=cfg.grad_accumulation_steps),
+            "residual_gripper_reg_loss": deque(
+                maxlen=cfg.grad_accumulation_steps
+            ),
+            "residual_gripper_abs_mean": deque(
+                maxlen=cfg.grad_accumulation_steps
+            ),
+            "residual_gripper_abs_max": deque(
+                maxlen=cfg.grad_accumulation_steps
+            ),
+        }
 
-            # Backward pass
-            normalized_loss.backward()
-
-            # Store recent train metrics
-            for metric_name, value in metrics.items():
-                if metric_name in recent_metrics:
-                    recent_metrics[metric_name].append(value)
-
-            # Compute gradient step index
-            gradient_step_idx = batch_idx // cfg.grad_accumulation_steps
-
-            # Compute smoothened train metrics
-            smoothened_metrics = compute_smoothened_metrics(recent_metrics)
-
-            # Push Metrics to W&B (every wandb_log_freq gradient steps)
-            log_step = gradient_step_idx if not cfg.resume else cfg.resume_step + gradient_step_idx
-            if distributed_state.is_main_process and log_step % cfg.wandb_log_freq == 0:
-                log_metrics_to_wandb(smoothened_metrics, "VLA Train", log_step, wandb)
-
-            # [If applicable] Linearly warm up learning rate from 10% to 100% of original
-            if cfg.lr_warmup_steps > 0:
-                lr_progress = min((gradient_step_idx + 1) / cfg.lr_warmup_steps, 1.0)  # Cap at 1.0
-                current_lr = original_lr * (0.1 + 0.9 * lr_progress)
-                for param_group in optimizer.param_groups:
-                    param_group["lr"] = current_lr
-
-            if distributed_state.is_main_process and gradient_step_idx % cfg.wandb_log_freq == 0:
-                # Log the learning rate
-                # Make sure to do this AFTER any learning rate modifications (e.g., warmup/decay)
-                wandb.log(
-                    {
-                        "VLA Train/Learning Rate": scheduler.get_last_lr()[0],
-                    },
-                    step=log_step,
-                )
-
-            # Optimizer and LR scheduler step
-            if (batch_idx + 1) % cfg.grad_accumulation_steps == 0:
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad()
-                progress.update()
-
-            # Save model checkpoint: either keep latest checkpoint only or all checkpoints
-            if gradient_step_idx > 0 and log_step % cfg.save_freq == 0:
-                save_training_checkpoint(
-                    cfg=cfg,
-                    run_dir=run_dir,
-                    log_step=log_step,
-                    vla=vla,
-                    processor=processor,
-                    proprio_projector=proprio_projector if cfg.use_proprio else None,
-                    noisy_action_projector=noisy_action_projector if cfg.use_diffusion else None,
-                    action_head=action_head if (cfg.use_l1_regression or cfg.use_diffusion) else None,
-                    train_dataset=train_dataset,
-                    distributed_state=distributed_state,
-                )
-
-            # Test model on validation set
-            if cfg.use_val_set and log_step > 0 and log_step % cfg.val_freq == 0:
-                run_validation(
+        # Start training
+        with tqdm.tqdm(total=cfg.max_steps, leave=False) as progress:
+            if cfg.use_residual_gripper_calibration:
+                vla.eval()
+                action_head.module.base_action_head.eval()
+                action_head.module.calibrator.train()
+            else:
+                vla.train()
+            optimizer.zero_grad()
+            for batch_idx, batch in enumerate(dataloader):
+                # Compute training metrics and loss
+                compute_diffusion_l1 = cfg.use_diffusion and batch_idx % cfg.diffusion_sample_freq == 0
+                loss, metrics = run_forward_pass(
                     vla=vla,
                     action_head=action_head,
                     noisy_action_projector=noisy_action_projector if cfg.use_diffusion else None,
                     proprio_projector=proprio_projector if cfg.use_proprio else None,
-                    val_dataloader=val_dataloader,
+                    batch=batch,
                     action_tokenizer=action_tokenizer,
                     device_id=device_id,
-                    cfg=cfg,
+                    use_l1_regression=cfg.use_l1_regression,
+                    use_decoupled_action_head=cfg.use_decoupled_action_head,
+                    use_residual_gripper_calibration=(
+                        cfg.use_residual_gripper_calibration
+                    ),
+                    residual_gripper_reg_weight=(
+                        cfg.residual_gripper_reg_weight
+                    ),
+                    gripper_loss_weight=cfg.gripper_loss_weight,
+                    gripper_transition_weight=cfg.gripper_transition_weight,
+                    velocity_loss_weight=cfg.velocity_loss_weight,
+                    use_diffusion=cfg.use_diffusion,
+                    use_proprio=cfg.use_proprio,
+                    use_film=cfg.use_film,
                     num_patches=NUM_PATCHES,
-                    log_step=log_step,
-                    distributed_state=distributed_state,
-                    val_time_limit=cfg.val_time_limit,
+                    compute_diffusion_l1=compute_diffusion_l1,
+                    num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
                 )
-                # Restore the correct mode after validation.
-                if cfg.use_residual_gripper_calibration:
-                    vla.eval()
-                    action_head.module.base_action_head.eval()
-                    action_head.module.calibrator.train()
-                else:
-                    vla.train()
 
-            # Stop training when max_steps is reached
-            if log_step == cfg.max_steps:
-                print(f"Max step {cfg.max_steps} reached! Stopping training...")
-                break
+                # Normalize loss to account for gradient accumulation
+                normalized_loss = loss / cfg.grad_accumulation_steps
+
+                # Backward pass
+                normalized_loss.backward()
+
+                # Store recent train metrics
+                for metric_name, value in metrics.items():
+                    if metric_name in recent_metrics:
+                        recent_metrics[metric_name].append(value)
+
+                # Compute gradient step index
+                gradient_step_idx = batch_idx // cfg.grad_accumulation_steps
+
+                # Compute smoothened train metrics
+                smoothened_metrics = compute_smoothened_metrics(recent_metrics)
+
+                # Push Metrics to W&B (every wandb_log_freq gradient steps)
+                log_step = gradient_step_idx if not cfg.resume else cfg.resume_step + gradient_step_idx
+                if distributed_state.is_main_process and log_step % cfg.wandb_log_freq == 0:
+                    log_metrics_to_wandb(smoothened_metrics, "VLA Train", log_step, wandb)
+
+                # [If applicable] Linearly warm up learning rate from 10% to 100% of original
+                if cfg.lr_warmup_steps > 0:
+                    lr_progress = min((gradient_step_idx + 1) / cfg.lr_warmup_steps, 1.0)  # Cap at 1.0
+                    current_lr = original_lr * (0.1 + 0.9 * lr_progress)
+                    for param_group in optimizer.param_groups:
+                        param_group["lr"] = current_lr
+
+                if distributed_state.is_main_process and gradient_step_idx % cfg.wandb_log_freq == 0:
+                    # Log the learning rate
+                    # Make sure to do this AFTER any learning rate modifications (e.g., warmup/decay)
+                    wandb.log(
+                        {
+                            "VLA Train/Learning Rate": scheduler.get_last_lr()[0],
+                        },
+                        step=log_step,
+                    )
+
+                # Optimizer and LR scheduler step
+                if (batch_idx + 1) % cfg.grad_accumulation_steps == 0:
+                    optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad()
+                    progress.update()
+
+                # Save model checkpoint: either keep latest checkpoint only or all checkpoints
+                if gradient_step_idx > 0 and log_step % cfg.save_freq == 0:
+                    save_training_checkpoint(
+                        cfg=cfg,
+                        run_dir=run_dir,
+                        log_step=log_step,
+                        vla=vla,
+                        processor=processor,
+                        proprio_projector=proprio_projector if cfg.use_proprio else None,
+                        noisy_action_projector=noisy_action_projector if cfg.use_diffusion else None,
+                        action_head=action_head if (cfg.use_l1_regression or cfg.use_diffusion) else None,
+                        train_dataset=train_dataset,
+                        distributed_state=distributed_state,
+                    )
+
+                # Test model on validation set
+                if cfg.use_val_set and log_step > 0 and log_step % cfg.val_freq == 0:
+                    run_validation(
+                        vla=vla,
+                        action_head=action_head,
+                        noisy_action_projector=noisy_action_projector if cfg.use_diffusion else None,
+                        proprio_projector=proprio_projector if cfg.use_proprio else None,
+                        val_dataloader=val_dataloader,
+                        action_tokenizer=action_tokenizer,
+                        device_id=device_id,
+                        cfg=cfg,
+                        num_patches=NUM_PATCHES,
+                        log_step=log_step,
+                        distributed_state=distributed_state,
+                        val_time_limit=cfg.val_time_limit,
+                    )
+                    # Restore the correct mode after validation.
+                    if cfg.use_residual_gripper_calibration:
+                        vla.eval()
+                        action_head.module.base_action_head.eval()
+                        action_head.module.calibrator.train()
+                    else:
+                        vla.train()
+
+                # Stop training when max_steps is reached
+                if log_step == cfg.max_steps:
+                    print(f"Max step {cfg.max_steps} reached! Stopping training...")
+                    break
 
 
 if __name__ == "__main__":

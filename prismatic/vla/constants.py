@@ -3,6 +3,10 @@ Important constants for VLA training and evaluation.
 
 Attempts to automatically identify the correct constants to set based on the Python command used to launch
 training or evaluation. If it is unclear, defaults to using the LIBERO simulation benchmark constants.
+
+Repository delta: OFT needs platform-specific action-chunk length, continuous
+action dimension, proprio dimension, and normalization mode shared by data,
+training, checkpoint loading, and inference.
 """
 import sys
 from enum import Enum

@@ -4,6 +4,10 @@ modeling_prismatic.py
 Core HuggingFace-style PrismaticPreTrainedModel and PrismaticForConditionalGeneration class definitions.
 Inherits from the default `transformers.PretrainedModel`. Meant to be standalone and self-contained,
 but exactly replicate the logic in `prismatic.models.vlms.prismatic.py`.
+
+Repository delta: the OFT path extends the baseline multimodal forward pass
+with multiple images, optional FiLM and proprio features, continuous L1 or
+diffusion action heads, action chunks, and continuous-action unnormalization.
 """
 
 import logging

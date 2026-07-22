@@ -2,6 +2,9 @@
 data_utils.py
 
 General utilities and classes for facilitating data loading and collation.
+
+Repository delta: OFT batches carry continuous action chunks and optional
+proprio/multi-image fields in addition to baseline token IDs and labels.
 """
 
 from dataclasses import dataclass

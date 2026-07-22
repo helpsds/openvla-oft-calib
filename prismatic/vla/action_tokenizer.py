@@ -2,6 +2,10 @@
 action_tokenizer.py
 
 Extension class; wraps base LLM/VLM tokenizer with logic to discretize and tokenize continuous robot actions.
+
+Repository delta: this tokenizer remains for baseline-compatible discrete
+prediction; OFT's main L1/diffusion paths consume continuous action tensors and
+do not decode their final actions through vocabulary bins.
 """
 
 from typing import List, Union

@@ -1,4 +1,9 @@
-"""Implementation of additional modules for the VLA's vision transformer."""
+"""FiLM modules added by OFT for language-conditioned visual features.
+
+Repository delta: baseline OpenVLA calls the vision backbone without language
+conditioning.  These wrappers apply an identity-initialized scale and shift to
+every ViT patch using the pooled language embedding.
+"""
 
 from functools import partial
 from typing import Any, Callable, Sequence, Tuple, Union

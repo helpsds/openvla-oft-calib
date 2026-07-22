@@ -2,6 +2,9 @@
 dataset.py
 
 Core interface script for configuring and initializing RLDS datasets.
+
+Repository delta: materialization propagates OFT chunk windows, continuous
+normalization, proprio, and additional camera settings through the RLDS graph.
 """
 
 import copy

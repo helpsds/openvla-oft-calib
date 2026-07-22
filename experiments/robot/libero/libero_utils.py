@@ -1,4 +1,9 @@
-"""Utils for evaluating policies in LIBERO simulation environments."""
+"""Utilities for evaluating policies in LIBERO simulation environments.
+
+Repository delta: OFT evaluation needs primary/wrist images in a consistent
+layout and size so multi-image action chunks receive the same observations used
+during training.
+"""
 
 import math
 import os

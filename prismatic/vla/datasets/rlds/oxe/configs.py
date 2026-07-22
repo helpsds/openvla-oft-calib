@@ -3,6 +3,9 @@ configs.py
 
 Defines per-dataset configuration (kwargs) for each dataset in Open-X Embodiment.
 
+Repository delta: OFT adds robot-platform observation/proprio mappings needed
+to construct continuous action chunks and multi-camera model inputs.
+
 Configuration adopts the following structure:
     image_obs_keys:
         primary: primary external RGB
