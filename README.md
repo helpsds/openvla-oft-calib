@@ -6,90 +6,104 @@
 
 **Summary video: https://youtu.be/T3Zkkr_NTSA**
 
-## 与原始 `openvla` 仓库的差异
+## 本项目相对 OpenVLA-OFT 的改动
 
-本目录以 `/data/home/yyz/openvla` 为比较基线。它不是在原始离散动作 OpenVLA
-上增加几个参数，而是引入了 **OpenVLA-OFT 连续动作训练/推理链路**，并在此基础上
-加入了本地的 **residual gripper calibration（夹爪残差校准）** 实验。为便于审查，
-关键差异文件的模块注释中均使用 `Repository delta` 标明该文件承担的改动。
+> **基线更正：** 本项目不是直接基于原始 OpenVLA 修改，而是基于官方
+> **OpenVLA-OFT** 仓库继续开发。当前本地比较基线为
+> `/data/home/yyz/openvla-oft-calib`，基线提交为 `e4287e9`；本目录对应
+> `calibvla-oft-v2-impl` 分支。
 
-### 1. 模型与动作表示
+OpenVLA-OFT 已经提供多相机视觉与 proprio 输入、连续动作 chunk、L1/Diffusion
+Action Head、FiLM、LoRA 微调以及 LIBERO/ALOHA 训练评估能力。这些是继承自官方
+OpenVLA-OFT 的能力，不属于本项目新增内容。
 
-| 文件 | 相对原始仓库的改动 |
-| --- | --- |
-| `prismatic/models/action_heads.py` | 新增 L1 连续回归、扩散动作头及手臂/夹爪解耦动作头，替代只依赖自回归离散 action token 的输出方式。 |
-| `prismatic/models/projectors.py` | 新增 proprio projector 和 diffusion noisy-action projector，将额外连续输入投影到 LLM embedding 空间。 |
-| `prismatic/models/film_vit_wrapper.py` | 新增 FiLM 语言条件化视觉骨干，可用语言 embedding 调制 ViT patch features。 |
-| `prismatic/models/residual_gripper_head.py` | 本地扩展：冻结官方 7D OFT 动作头，仅对第 7 维夹爪输出施加有界、置信度门控的残差。零初始化时与基础 OFT 输出严格一致。 |
-| `prismatic/extern/hf/modeling_prismatic.py` | HF 模型前向与动作预测支持多相机图像、proprio token、FiLM、L1/diffusion action head、动作 chunk 和连续动作反归一化。 |
-| `prismatic/vla/constants.py` | 集中定义 LIBERO、ALOHA、Bridge 的动作维度、chunk 长度、proprio 维度和归一化方式。 |
-| `prismatic/models/vlas/openvla.py` | 轻量 wrapper 的行为与 OFT 连续动作路径对齐；主要连续动作逻辑移至 HF 模型和 action head。 |
-| `prismatic/vla/action_tokenizer.py` | 不再保留原始目录中的实验性 tokenizer 扩展，离散 tokenizer 只承担兼容路径。 |
+本项目的主要工作是在不破坏官方 OFT 策略的前提下，增加
+**residual gripper calibration（夹爪残差校准）**，并完善对应的训练、加载、评估和
+回归验证工具链。
 
-连续动作推理的数据流如下：
+### 1. 夹爪残差校准
+
+新增 `prismatic/models/residual_gripper_head.py`：
+
+- 冻结官方 OFT 的 7D L1 Action Head；
+- 保持前 6 个机械臂动作维度完全不变；
+- 只对第 7 维夹爪动作预测一个小型可学习残差；
+- 使用 `tanh` 限制最大修正幅度，避免校准器主导基础策略；
+- 使用置信度门控，仅在官方夹爪输出接近决策边界时施加强修正；
+- 校准器最后一层采用零初始化，未训练时输出与官方 OFT 严格一致；
+- 在连续归一化动作空间中完成校准，再复用官方 OFT 的反归一化流程。
 
 ```text
-多相机图像 ──> vision backbone ─┐
-语言指令 ──> LLM embeddings ────┼─> action-token hidden states
-proprio ──> projector ───────────┘               │
-                                                  ├─> L1 action head ─> action chunk
-                                                  └─> diffusion head ─> action chunk
-                                                               │
-                                              可选 gripper residual calibration
+官方 OFT action chunk
+        │
+        ├── arm dimensions 0..5 ─────────────────────────> 原样输出
+        │
+        └── gripper dimension 6
+                    + uncertainty_gate × bounded_residual ─> 校准后夹爪动作
 ```
 
-### 2. 训练链路
+`prismatic/models/action_heads.py` 同时增加了动作头中间特征复用和实验性的
+`DecoupledActionHead`。早期解耦方案出现性能回退后，最终方案改为保留官方 7D
+输出层，只外挂残差夹爪校准器。
 
-| 文件 | 相对原始仓库的改动 |
-| --- | --- |
-| `vla-scripts/finetune.py` | 从基础 LoRA 微调扩展为 OFT 主训练入口；支持 L1/diffusion loss、action chunk、proprio、FiLM、额外相机、独立组件 checkpoint，以及仅训练夹爪校准器。 |
-| `prismatic/training/train_utils.py` | 新增当前动作/未来动作 token mask 和训练指标工具。 |
-| `prismatic/training/strategies/base_strategy.py` | 调整训练策略以适配新的批数据字段与组件保存方式。 |
-| `prismatic/util/data_utils.py` | collator 支持 OFT 所需的额外观测和连续动作字段。 |
-| `vla-scripts/merge_lora_weights_and_save.py` | 新增 LoRA 权重合并和可部署模型导出脚本。 |
+### 2. 训练流程
 
-Residual gripper 模式刻意冻结基础 action head，只优化小型 calibrator。其目标是保持
-前六个机械臂动作维度不变，并限制夹爪修正幅度，降低校准破坏基础策略的风险。
+`vla-scripts/finetune.py` 新增 residual-gripper-only 训练模式：
 
-### 3. 数据管线
+- `use_residual_gripper_calibration`：启用夹爪残差训练；
+- `residual_gripper_hidden_dim`：设置校准器隐藏层宽度；
+- `residual_gripper_reg_weight`：约束残差幅度的正则权重；
+- 从官方 OFT checkpoint 初始化基础 Action Head；
+- 冻结 VLA、LoRA 和基础 Action Head，优化器只更新 calibrator；
+- 独立记录残差损失、平均幅度和最大幅度；
+- 分别保存基础 `action_head` 与 `gripper_calibrator` checkpoint；
+- 支持从本地最新组件 checkpoint 恢复训练。
 
-以下文件共同把 RLDS 样本从“单步离散动作”扩展为“历史观测 + 未来动作 chunk”，
-并增加多相机、proprio、无操作过滤和不同机器人平台的数据配置：
+### 3. 推理与组件加载
 
-- `prismatic/vla/datasets/datasets.py`
-- `prismatic/vla/datasets/rlds/dataset.py`
-- `prismatic/vla/datasets/rlds/traj_transforms.py`
-- `prismatic/vla/datasets/rlds/oxe/{configs,materialize,mixtures,transforms}.py`
-- `prismatic/vla/datasets/rlds/utils/data_utils.py`
+`experiments/robot/openvla_utils.py` 增加：
 
-这些改动会改变 batch 字段、tensor shape 和归一化统计，不能直接假定与原始仓库的
-训练 checkpoint 或自定义数据加载器完全兼容。
+- `component_checkpoint`，允许基础 VLA 与 OFT 组件从不同位置加载；
+- action head、proprio projector 和 gripper calibrator 的严格 checkpoint 查找；
+- residual 模式下对基础 L1 head 和 calibrator 的组合加载；
+- calibrator 缺失时使用零残差初始化，从而回退到官方 OFT 行为；
+- residual 与 decoupled 两种实验动作头的互斥检查。
 
-### 4. 推理与评估
+### 4. LIBERO 评估与实验工具
 
-| 文件 | 相对原始仓库的改动 |
-| --- | --- |
-| `experiments/robot/openvla_utils.py` | 统一加载 VLA、processor、action head、proprio/noisy-action projector 和 residual calibrator，并执行连续动作推理。 |
-| `experiments/robot/robot_utils.py` | 通用执行循环改为缓存和消费 action chunk。 |
-| `experiments/robot/libero/run_libero_eval.py` | LIBERO 评估支持双相机、proprio、open-loop chunk、夹爪阈值/延迟/迟滞及 residual calibration 实验。 |
-| `experiments/robot/libero/libero_utils.py` | LIBERO 图像与环境辅助函数适配 OFT 观测格式。 |
-| `experiments/robot/aloha/` | 新增 ALOHA 真机数据预处理、环境和评估支持。 |
-| `vla-scripts/deploy.py` | 部署服务适配 OFT 配置和 chunked continuous actions。 |
+`experiments/robot/libero/run_libero_eval.py` 增加 residual calibration 配置和仅作用于
+夹爪维度的延迟队列，用于比较官方 OFT、残差校准、阈值、迟滞和不同夹爪延迟策略。
 
-### 5. 本地实验文件与非源码产物
+新增实验脚本：
 
-`scripts/run_exp*.sh`、`scripts/eval_residual_checkpoints.sh`、
-`scripts/compare_oft_v2.py` 和 `scripts/test_residual_gripper_equivalence.py` 是本地实验/验证入口。
-`experiments/logs/`、`reports/`、`rollouts/`、`runs/`、`wandb/`、`*.before_*`
-以及 `*.pyc` 属于运行产物或历史备份，不是原始 OpenVLA 源码差异的一部分。
+- `scripts/test_residual_gripper_equivalence.py`：验证零残差等价性、前六维动作不变及 checkpoint 加载；
+- `scripts/compare_oft_v2.py`：生成官方 OFT 与 v2 的成对评估结果；
+- `scripts/eval_residual_checkpoints.sh`：批量评估不同训练步数的 calibrator；
+- `scripts/run_exp1_step20.sh`：执行官方、零残差和训练后残差的无回归对照；
+- `scripts/run_exp7_delay_pilot.sh`、`scripts/run_exp7_delay_search.sh`：执行夹爪延迟实验。
 
-### 6. 兼容性注意事项
+### 5. 当前实验结果
 
-- `ACTION_DIM`、`NUM_ACTIONS_CHUNK`、`PROPRIO_DIM` 必须与机器人平台及 checkpoint 一致。
-- `use_l1_regression` 与 `use_diffusion` 是互斥的动作生成路径。
-- 启用 residual gripper calibration 时，基础 L1 action-head checkpoint 仍然是必需的。
-- 训练和推理必须使用一致的 action/proprio normalization statistics。
-- 原始仓库中的 CalibVLA 离散 tokenizer、temperature scaling 和 soft decoder 实验没有合并到 OFT 主路径。
+LIBERO nominal no-regression 实验共评估 200 个 episode：
+
+| 方法 | 成功数 | 成功率 | 相对官方新增失败 |
+| --- | ---: | ---: | ---: |
+| 官方 OpenVLA-OFT | 199/200 | 99.5% | — |
+| Zero Residual | 199/200 | 99.5% | 0 |
+| Residual Step-20 | 199/200 | 99.5% | 0 |
+
+结果表明最终 residual 方案保持了官方 OFT 的 nominal 性能，并满足零初始化兼容性和
+前六维动作不变的设计目标。该实验验证的是**无回归兼容性**；当前结果不表示整体任务
+成功率已经超过官方 OFT。
+
+### 6. 兼容性与仓库管理
+
+- residual 模式目前面向 LIBERO 7D 动作，其中第 7 维为夹爪；
+- 基础 L1 Action Head checkpoint 是 residual 模式的必要输入；
+- 训练与推理必须使用一致的 action/proprio normalization statistics；
+- `component_checkpoint` 中同类组件最多只能存在一个目标 checkpoint；
+- `runs/`、`reports/`、`experiments/logs/`、模型权重和调试备份均由 `.gitignore` 排除；
+- README 中未列出的 OFT 模型、数据和部署能力默认继承自官方 OpenVLA-OFT。
 
 ## System Requirements
 
